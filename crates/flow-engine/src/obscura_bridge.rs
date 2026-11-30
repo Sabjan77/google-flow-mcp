@@ -117,6 +117,7 @@ struct CdpWs {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     next_id: u64,
+    last_file_chooser_node: Option<i64>,
 }
 
 impl CdpWs {
@@ -124,7 +125,11 @@ impl CdpWs {
         let (ws, _) = connect_async(ws_url)
             .await
             .map_err(|e| FlowError::ProtocolDrift(format!("Obscura WS connect failed: {e}")))?;
-        Ok(Self { ws, next_id: 1 })
+        Ok(Self {
+            ws,
+            next_id: 1,
+            last_file_chooser_node: None,
+        })
     }
 
     async fn send(
@@ -161,6 +166,11 @@ impl CdpWs {
             };
             if let Message::Text(txt) = frame {
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if v.get("method").and_then(|m| m.as_str()) == Some("Page.fileChooserOpened") {
+                        if let Some(bnid) = v["params"]["backendNodeId"].as_i64() {
+                            self.last_file_chooser_node = Some(bnid);
+                        }
+                    }
                     if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
                         if let Some(err) = v.get("error") {
                             return Err(FlowError::ProtocolDrift(format!(
@@ -208,6 +218,29 @@ impl CdpWs {
         )
         .await?;
         Ok(())
+    }
+
+    async fn wait_for_file_chooser(&mut self, timeout_ms: u64) -> Option<i64> {
+        if let Some(bnid) = self.last_file_chooser_node.take() {
+            return Some(bnid);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, self.ws.next()).await {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v.get("method").and_then(|m| m.as_str()) == Some("Page.fileChooserOpened") {
+                            if let Some(bnid) = v["params"]["backendNodeId"].as_i64() {
+                                return Some(bnid);
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        None
     }
 }
 
@@ -776,128 +809,203 @@ impl ObscuraFlowBridge {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
 
-        let check_input_js = r#"(() => {
-            const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
-            if (!inputs.length) return '';
-            return inputs.map(i => i.getAttribute('accept') || '*').join(' | ');
-        })()"#;
+        // Install JS hook to capture detached <input type="file"> elements created dynamically on click
+        let _ = cdp
+            .eval(
+                &sid,
+                r#"(() => {
+                    window.__flowMcpInput = null;
+                    if (!window.__flowMcpHooked) {
+                        window.__flowMcpHooked = true;
+                        const origClick = HTMLInputElement.prototype.click;
+                        HTMLInputElement.prototype.click = function() {
+                            if (this.type === 'file') {
+                                window.__flowMcpInput = this;
+                                this.setAttribute('data-flow-mcp-file', '1');
+                                if (!this.isConnected) {
+                                    this.style.display = 'none';
+                                    document.body.appendChild(this);
+                                }
+                                return;
+                            }
+                            return origClick.apply(this, arguments);
+                        };
+                    }
+                })()"#,
+            )
+            .await;
 
-        let mut accept_str = cdp
-            .eval(&sid, check_input_js)
+        let mut clicked_step = String::new();
+        let btn_sel = if attach_to_prompt {
+            r#"button[aria-label="Add ingredients to the prompt box"]"#
+        } else {
+            r#"button[aria-label="Add media menu"]"#
+        };
+        let btn_xy = cdp
+            .eval(
+                &sid,
+                &format!(
+                    r#"(() => {{
+                        const b = document.querySelector({sel}) || document.querySelector('button[aria-label="Add media menu"]');
+                        if (!b) return null;
+                        const r = b.getBoundingClientRect();
+                        return {{ x: r.x + r.width/2, y: r.y + r.height/2, label: b.getAttribute('aria-label') || '' }};
+                    }})()"#,
+                    sel = serde_json::to_string(btn_sel).unwrap()
+                ),
+            )
             .await
             .ok()
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_default();
-        let mut clicked_step = String::from("INPUT_ALREADY_PRESENT");
+            .unwrap_or(Value::Null);
+        if let (Some(x), Some(y)) = (btn_xy["x"].as_f64(), btn_xy["y"].as_f64()) {
+            let _ = cdp.click_xy(&sid, x, y).await;
+            clicked_step = format!("CLICKED:{}", btn_xy["label"].as_str().unwrap_or("btn"));
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
 
-        if accept_str.is_empty() {
-            let btn_sel = if attach_to_prompt {
-                r#"button[aria-label="Add ingredients to the prompt box"]"#
-            } else {
-                r#"button[aria-label="Add media menu"]"#
-            };
-            let btn_xy = cdp
+        let captured_after_primary = cdp
+            .eval(&sid, r#"Boolean(window.__flowMcpInput || document.querySelector('input[type="file"]'))"#)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if !captured_after_primary {
+            let sub_xy = cdp
                 .eval(
                     &sid,
-                    &format!(
-                        r#"(() => {{
-                            const b = document.querySelector({sel}) || document.querySelector('button[aria-label="Add media menu"]');
-                            if (!b) return null;
-                            const r = b.getBoundingClientRect();
-                            return {{ x: r.x + r.width/2, y: r.y + r.height/2, label: b.getAttribute('aria-label') || '' }};
-                        }})()"#,
-                        sel = serde_json::to_string(btn_sel).unwrap()
-                    ),
+                    r#"(() => {
+                        const opts = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li, label'));
+                        const opt = opts.find(el => {
+                            const r = el.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return false;
+                            return /upload|from device|computer|import/i.test((el.innerText || el.getAttribute('aria-label') || '').trim());
+                        });
+                        if (!opt) return null;
+                        const r = opt.getBoundingClientRect();
+                        return { x: r.x + r.width/2, y: r.y + r.height/2, text: (opt.innerText || '').trim().slice(0, 40) };
+                    })()"#,
                 )
                 .await
                 .ok()
                 .unwrap_or(Value::Null);
-            if let (Some(x), Some(y)) = (btn_xy["x"].as_f64(), btn_xy["y"].as_f64()) {
+            if let (Some(x), Some(y)) = (sub_xy["x"].as_f64(), sub_xy["y"].as_f64()) {
                 let _ = cdp.click_xy(&sid, x, y).await;
-                clicked_step = format!("CLICKED:{}", btn_xy["label"].as_str().unwrap_or("btn"));
+                clicked_step.push_str(&format!(" -> SUBMENU:{}", sub_xy["text"].as_str().unwrap_or("")));
                 tokio::time::sleep(Duration::from_millis(900)).await;
-            }
-            accept_str = cdp
-                .eval(&sid, check_input_js)
-                .await
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_default();
-
-            if accept_str.is_empty() {
-                let sub_xy = cdp
-                    .eval(
-                        &sid,
-                        r#"(() => {
-                            const opts = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li, label'));
-                            const opt = opts.find(el => {
-                                const r = el.getBoundingClientRect();
-                                if (r.width <= 0 || r.height <= 0) return false;
-                                return /upload|from device|computer|import/i.test((el.innerText || el.getAttribute('aria-label') || '').trim());
-                            });
-                            if (!opt) return null;
-                            const r = opt.getBoundingClientRect();
-                            return { x: r.x + r.width/2, y: r.y + r.height/2, text: (opt.innerText || '').trim().slice(0, 40) };
-                        })()"#,
-                    )
-                    .await
-                    .ok()
-                    .unwrap_or(Value::Null);
-                if let (Some(x), Some(y)) = (sub_xy["x"].as_f64(), sub_xy["y"].as_f64()) {
-                    let _ = cdp.click_xy(&sid, x, y).await;
-                    clicked_step.push_str(&format!(" -> SUBMENU:{}", sub_xy["text"].as_str().unwrap_or("")));
-                    tokio::time::sleep(Duration::from_millis(900)).await;
-                }
-                accept_str = cdp
-                    .eval(&sid, check_input_js)
-                    .await
-                    .ok()
-                    .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_default();
             }
         }
 
+        // Inject real File objects into the captured window.__flowMcpInput via chunked base64 + DataTransfer
         let mut attached = false;
-        if let Ok(doc) = cdp.send("DOM.getDocument", json!({ "depth": -1 }), Some(&sid)).await {
-            if let Some(root_id) = doc["root"]["nodeId"].as_i64() {
-                if let Ok(q) = cdp
-                    .send(
-                        "DOM.querySelector",
-                        json!({ "nodeId": root_id, "selector": "input[type=\"file\"]" }),
-                        Some(&sid),
-                    )
-                    .await
-                {
-                    if let Some(node_id) = q["nodeId"].as_i64().filter(|&id| id > 0) {
-                        if cdp
-                            .send(
-                                "DOM.setFileInputFiles",
-                                json!({ "nodeId": node_id, "files": valid_files }),
-                                Some(&sid),
-                            )
-                            .await
-                            .is_ok()
-                        {
-                            attached = true;
+        let mut method_used = String::from("none");
+        let has_hooked = cdp
+            .eval(&sid, r#"Boolean(window.__flowMcpInput || document.querySelector('input[data-flow-mcp-file="1"], input[type="file"]'))"#)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if has_hooked {
+            let _ = cdp.eval(&sid, "window.__flowUploadList = [];").await;
+            for fpath in &valid_files {
+                if let Ok(bytes) = tokio::fs::read(fpath).await {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let fname = std::path::Path::new(fpath)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("upload.bin");
+                    let ext = std::path::Path::new(fpath)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let mime = match ext.as_str() {
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "png" => "image/png",
+                        "webp" => "image/webp",
+                        "gif" => "image/gif",
+                        "mp4" => "video/mp4",
+                        "mov" => "video/quicktime",
+                        "webm" => "video/webm",
+                        _ => "application/octet-stream",
+                    };
+                    let _ = cdp
+                        .eval(
+                            &sid,
+                            &format!(
+                                "window.__flowCur = {{ name: {}, mime: {}, chunks: [] }};",
+                                serde_json::to_string(fname).unwrap(),
+                                serde_json::to_string(mime).unwrap()
+                            ),
+                        )
+                        .await;
+                    for chunk in b64.as_bytes().chunks(32 * 1024) {
+                        if let Ok(s) = std::str::from_utf8(chunk) {
                             let _ = cdp
                                 .eval(
                                     &sid,
-                                    r#"(() => {
-                                        const inp = document.querySelector('input[type="file"]');
-                                        if (inp) {
-                                            inp.dispatchEvent(new Event('input', { bubbles: true }));
-                                            inp.dispatchEvent(new Event('change', { bubbles: true }));
-                                        }
-                                    })()"#,
+                                    &format!(
+                                        "window.__flowCur.chunks.push({});",
+                                        serde_json::to_string(s).unwrap()
+                                    ),
                                 )
                                 .await;
                         }
                     }
+                    let _ = cdp
+                        .eval(&sid, "window.__flowUploadList.push(window.__flowCur);")
+                        .await;
                 }
             }
+
+            let finalize_js = r#"(() => {
+                try {
+                    const inp = window.__flowMcpInput || document.querySelector('input[data-flow-mcp-file="1"], input[type="file"]');
+                    if (!inp) return JSON.stringify({ ok: false, reason: 'NO_INPUT' });
+                    const filesArr = [];
+                    for (const f of (window.__flowUploadList || [])) {
+                        const bin = atob(f.chunks.join(''));
+                        const arr = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                        filesArr.push(new File([arr], f.name, { type: f.mime }));
+                    }
+                    if (typeof DataTransfer !== 'undefined') {
+                        const dt = new DataTransfer();
+                        for (const f of filesArr) dt.items.add(f);
+                        inp.files = dt.files;
+                    } else {
+                        const fileList = Object.assign(filesArr, { item: (i) => filesArr[i] || null });
+                        Object.defineProperty(inp, 'files', { value: fileList, configurable: true });
+                    }
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    inp.dispatchEvent(new Event('change', { bubbles: true }));
+                    return JSON.stringify({ ok: true, count: inp.files.length, accept: inp.getAttribute('accept') || '*' });
+                } catch (e) {
+                    return JSON.stringify({ ok: false, reason: String(e) });
+                }
+            })()"#;
+            let res = cdp
+                .eval(&sid, finalize_js)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()))
+                .unwrap_or_else(|| json!({ "ok": false, "reason": "FINALIZE_EVAL_FAILED" }));
+            attached = res["ok"].as_bool().unwrap_or(false);
+            method_used = if attached {
+                format!(
+                    "ChunkedDataTransfer(count={}, accept={})",
+                    res["count"].as_u64().unwrap_or(0),
+                    res["accept"].as_str().unwrap_or("*")
+                )
+            } else {
+                res["reason"].as_str().unwrap_or("none").to_string()
+            };
+        } else {
+            method_used = "NO_FILE_INPUT_CAPTURED".into();
         }
 
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
         let media_after = cdp
             .eval(&sid, r#"document.querySelectorAll('img[src*="/asb/"], video').length"#)
             .await
@@ -919,7 +1027,7 @@ impl ObscuraFlowBridge {
             "attach_to_prompt": attach_to_prompt,
             "uploaded_files": valid_files,
             "input_attached": attached,
-            "input_accept": accept_str,
+            "upload_method": method_used,
             "clicked_step": clicked_step,
             "media_before": media_before,
             "media_after": media_after,

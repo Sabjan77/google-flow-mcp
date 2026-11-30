@@ -141,6 +141,7 @@ pub struct FlowApp {
     pub chrome: Arc<CdpFlowBridge>,
     pub jobs: JobManager,
     last_update_check_epoch: std::sync::atomic::AtomicU64,
+    last_cookie_sync_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl FlowApp {
@@ -212,6 +213,35 @@ impl FlowApp {
             chrome,
             jobs,
             last_update_check_epoch: std::sync::atomic::AtomicU64::new(0),
+            last_cookie_sync_epoch: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Automatically syncs fresh Firefox cookies at most once every 10 minutes on any MCP call,
+    /// eliminating the need to manually run `google-flow-obscura-mcp sync` in PowerShell.
+    async fn maybe_auto_sync_firefox(&self) {
+        use std::sync::atomic::Ordering;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = self.last_cookie_sync_epoch.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < 600 {
+            return;
+        }
+        if self
+            .last_cookie_sync_epoch
+            .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(res) = sync_all_firefox_accounts(&self.state_dir).await {
+            tracing::info!(
+                active = %res.active_account,
+                synced = res.synced_accounts.len(),
+                "Auto-synced Firefox cookies in background"
+            );
         }
     }
 
@@ -247,6 +277,9 @@ impl FlowApp {
 
     pub async fn dispatch(&self, name: &str, args: Value) -> ToolOutput {
         self.maybe_trigger_obscura_update();
+        if name != "auth_sync_firefox" {
+            self.maybe_auto_sync_firefox().await;
+        }
         match name {
             "auth_status" => match AccountRegistry::new(self.state_dir.clone()).and_then(|r| r.load()) {
                 Ok(data) => ToolOutput::ok(json!({ "registry": data, "no_spend": self.policy.no_spend })),
