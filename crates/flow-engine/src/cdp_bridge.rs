@@ -961,43 +961,107 @@ impl CdpFlowBridge {
             )));
         }
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let btn_disabled: bool = page
-            .evaluate(
-                r#"(() => {
-                    const b = document.querySelector('button[aria-label="Start generation"]');
-                    if (!b) return true;
-                    return !!b.disabled || b.getAttribute('aria-disabled') === 'true';
-                })()"#,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.into_value().ok())
-            .unwrap_or(false);
+        // Wait up to 12s for any ingredient upload to finish and Start generation button to become enabled
+        for _ in 0..12 {
+            let enabled: bool = page
+                .evaluate(
+                    r#"(() => {
+                        const b = document.querySelector('button[aria-label="Start generation"]');
+                        if (!b) return false;
+                        b.scrollIntoView({ block: 'center', inline: 'nearest' });
+                        return !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+                    })()"#,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.into_value().ok())
+                .unwrap_or(false);
+            if enabled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
 
-        let submit_state = if btn_disabled {
-            // Fallback: press Enter inside the focused prompt textbox
+        // Submit with post-click verification (trusted click -> CDP Enter -> JS click retry if prompt stays in textbox)
+        let mut submit_state = String::from("NO_START_BTN");
+        let mut submitted = false;
+        for attempt in 1..=4 {
+            let _ = Self::dismiss_policy_modal(&page).await;
             let _ = page
                 .evaluate(
                     r#"(() => {
-                        const el = document.querySelector('[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]');
-                        if (el) {
-                            el.focus();
-                            el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
-                        }
+                        const b = document.querySelector('button[aria-label="Start generation"]');
+                        if (b) b.scrollIntoView({ block: 'center', inline: 'nearest' });
                     })()"#,
                 )
                 .await;
-            "START_BTN_DISABLED_ENTER_FALLBACK".to_string()
-        } else if let Ok(btn) = page.find_element(r#"button[aria-label="Start generation"]"#).await {
-            if btn.click().await.is_ok() {
-                "TRUSTED_CLICK_START_GENERATION".to_string()
-            } else {
-                "CLICK_FAILED".to_string()
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            match attempt {
+                1 | 3 => {
+                    if let Ok(btn) = page.find_element(r#"button[aria-label="Start generation"]"#).await {
+                        if btn.click().await.is_ok() {
+                            submit_state = format!("TRUSTED_CLICK_START_GENERATION_TRY_{attempt}");
+                        } else {
+                            submit_state = format!("CLICK_FAILED_TRY_{attempt}");
+                        }
+                    }
+                }
+                2 => {
+                    // Real CDP Enter key inside the focused prompt textbox
+                    if let Ok(box_el) = page
+                        .find_element(r#"[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]"#)
+                        .await
+                    {
+                        let _ = box_el.click().await;
+                        let _ = box_el.press_key("Enter").await;
+                        submit_state = "CDP_ENTER_KEY_TRY_2".to_string();
+                    }
+                }
+                _ => {
+                    // Direct DOM .click() on the Start generation button
+                    let clicked: bool = page
+                        .evaluate(
+                            r#"(() => {
+                                const b = document.querySelector('button[aria-label="Start generation"]');
+                                if (!b) return false;
+                                b.scrollIntoView({ block: 'center' });
+                                b.click();
+                                return true;
+                            })()"#,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_value().ok())
+                        .unwrap_or(false);
+                    submit_state = if clicked {
+                        "JS_CLICK_START_GENERATION_TRY_4".to_string()
+                    } else {
+                        "NO_START_BTN".to_string()
+                    };
+                }
             }
-        } else {
-            "NO_START_BTN".to_string()
-        };
+
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let box_len: usize = page
+                .evaluate(
+                    r#"(() => {
+                        const el = document.querySelector('[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]');
+                        if (!el) return 0;
+                        return (el.innerText || el.value || '').trim().length;
+                    })()"#,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.into_value().ok())
+                .unwrap_or(0);
+            if box_len < 15 {
+                submitted = true;
+                break;
+            }
+            tracing::warn!(attempt, box_len, %submit_state, "Prompt still in textbox after submit attempt; retrying");
+        }
+        tracing::info!(%submit_state, submitted, "Flow prompt submit verification complete");
 
         // 3. Poll for Flow's live credit approval prompt (auto-approve if quoted <= max_credits)
         // and either a new <video> element or Flow's 2026 media card (`play_circle` -> `download` -> `720p Original size`)
