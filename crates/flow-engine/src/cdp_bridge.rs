@@ -482,6 +482,60 @@ impl CdpFlowBridge {
         }))
     }
 
+    /// Detects and accepts Flow's "Rights to use this image" / "Prohibited Use Policy" modal
+    /// via a trusted CDP click on the "I agree" button, waiting up to 5s for the dialog to close.
+    async fn dismiss_policy_modal(page: &chromiumoxide::Page) -> bool {
+        let found: bool = page
+            .evaluate(
+                r#"(() => {
+                    const txt = document.body ? (document.body.innerText || '') : '';
+                    if (!/prohibited use policy|rights to use this image/i.test(txt)) return false;
+                    const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => {
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        return /^i\s+agree$/i.test((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim());
+                    });
+                    const btn = btns.length ? btns[btns.length - 1] : null;
+                    if (!btn) return false;
+                    btn.setAttribute('data-flow-mcp-agree', '1');
+                    return true;
+                })()"#,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(false);
+
+        if !found {
+            return false;
+        }
+
+        if let Ok(btn) = page.find_element(r#"[data-flow-mcp-agree="1"]"#).await {
+            let _ = btn.click().await;
+            tracing::info!("Clicked 'I agree' on Flow Prohibited Use Policy / Rights modal");
+            // Wait up to 5s for the modal to close
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let still_open: bool = page
+                    .evaluate(
+                        r#"(() => {
+                            const txt = document.body ? (document.body.innerText || '') : '';
+                            return /prohibited use policy|rights to use this image/i.test(txt);
+                        })()"#,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_value().ok())
+                    .unwrap_or(false);
+                if !still_open {
+                    break;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     async fn attach_files_to_page(
         page: &chromiumoxide::Page,
         valid_files: &[String],
@@ -857,8 +911,17 @@ impl CdpFlowBridge {
         if !valid_ingredients.is_empty() {
             let (_attached, _accept, _step) =
                 Self::attach_files_to_page(&page, &valid_ingredients, true).await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if Self::dismiss_policy_modal(&page).await {
+                // Give Flow extra time to finish uploading & attaching the ingredient thumbnail after agreement
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            } else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         }
+
+        // Dismiss any late-arriving policy modal before filling & submitting prompt
+        let _ = Self::dismiss_policy_modal(&page).await;
 
         // 2. Fill prompt & send trusted CDP click on `button[aria-label="Start generation"]`
         let effective_prompt = Self::compose_flow_prompt(prompt, model, aspect_ratio, duration_secs);
@@ -971,6 +1034,15 @@ impl CdpFlowBridge {
         let mut downloaded_mp4: Option<PathBuf> = None;
         let mut approved_once = false;
         while tokio::time::Instant::now() < gen_deadline {
+            // If a Prohibited Use Policy / Rights modal popped up after submit, accept it and re-click Start generation
+            if Self::dismiss_policy_modal(&page).await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if let Ok(btn) = page.find_element(r#"button[aria-label="Start generation"]"#).await {
+                    let _ = btn.click().await;
+                    tracing::info!("Re-clicked Start generation after dismissing Prohibited Use Policy modal");
+                }
+            }
+
             if !approved_once {
                 let approve_check = page
                     .evaluate(

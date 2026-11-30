@@ -1005,7 +1005,34 @@ impl ObscuraFlowBridge {
             method_used = "NO_FILE_INPUT_CAPTURED".into();
         }
 
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        // Accept Flow's "Rights to use this image" / "Prohibited Use Policy" modal if it appears after upload
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let agree_xy = cdp
+            .eval(
+                &sid,
+                r#"(() => {
+                    const txt = document.body ? (document.body.innerText || '') : '';
+                    if (!/prohibited use policy|rights to use this image/i.test(txt)) return null;
+                    const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => {
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) return false;
+                        return /^i\s+agree$/i.test((el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim());
+                    });
+                    const btn = btns.length ? btns[btns.length - 1] : null;
+                    if (!btn) return null;
+                    const r = btn.getBoundingClientRect();
+                    return { x: r.x + r.width/2, y: r.y + r.height/2 };
+                })()"#,
+            )
+            .await
+            .ok()
+            .unwrap_or(Value::Null);
+        if let (Some(x), Some(y)) = (agree_xy["x"].as_f64(), agree_xy["y"].as_f64()) {
+            let _ = cdp.click_xy(&sid, x, y).await;
+            tracing::info!("Clicked 'I agree' on Flow Prohibited Use Policy modal in Obscura");
+        }
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let media_after = cdp
             .eval(&sid, r#"document.querySelectorAll('img[src*="/asb/"], video').length"#)
             .await
