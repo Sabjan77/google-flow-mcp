@@ -1,0 +1,14 @@
+[package]
+name = "flow-web"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flow-core = { path = "../flow-core" }
+flow-auth = { path = "../flow-auth" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+tracing.workspace = true

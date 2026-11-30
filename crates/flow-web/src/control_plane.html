@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Google Flow MCP Control Plane</title>
+<style>
+:root {
+  --bg: #111317;
+  --surface: #181B20;
+  --surface-2: #1F232A;
+  --border: rgba(255, 255, 255, 0.08);
+  --text: #F3F4F6;
+  --text-2: #A1A8B3;
+  --muted: #6B7280;
+  --accent: #3B82F6;
+  --ok: #10B981;
+  --warn: #F59E0B;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr);
+  min-height: 100vh;
+}
+aside {
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+.nav-group { display: flex; flex-direction: column; gap: 4px; }
+.nav-label { font-size: 12px; color: var(--muted); padding: 0 8px 4px; }
+.nav-btn {
+  display: flex; align-items: center; gap: 10px;
+  background: transparent; border: none; color: var(--text-2);
+  padding: 8px; border-radius: 8px; cursor: pointer; text-align: left; font-size: 13.5px;
+}
+.nav-btn.active, .nav-btn:hover { background: var(--surface-2); color: var(--text); }
+main {
+  padding: 24px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+header {
+  display: flex; justify-content: space-between; align-items: center;
+  border-bottom: 1px solid var(--border); padding-bottom: 16px;
+}
+h1 { font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+.actions { display: flex; gap: 8px; }
+.btn {
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+  padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 13px;
+}
+.btn-primary { background: var(--text); color: #111317; border-color: transparent; font-weight: 500; }
+.stats {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
+}
+.stat {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px 16px;
+}
+.stat-label { color: var(--muted); font-size: 12px; }
+.stat-val { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 4px; }
+.loupe-stage {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  height: 360px; display: flex; flex-direction: column; overflow: hidden;
+}
+.loupe-bar {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px; border-bottom: 1px solid var(--border); font-size: 13px; color: var(--text-2);
+}
+.loupe-canvas {
+  flex: 1; display: flex; align-items: center; justify-content: center;
+  color: var(--muted); font-family: ui-monospace, monospace; font-size: 13px;
+}
+.filmstrip {
+  display: flex; gap: 12px; overflow-x: auto; padding-bottom: 6px;
+}
+.clip-tile {
+  min-width: 180px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px; flex-shrink: 0;
+}
+.clip-title { font-size: 13px; font-weight: 500; }
+.clip-meta { font-size: 12px; color: var(--muted); font-family: ui-monospace, monospace; margin-top: 4px; }
+</style>
+</head>
+<body>
+  <aside>
+    <div class="brand"><span class="dot"></span><span>Google Flow MCP</span></div>
+    <div class="nav-group">
+      <div class="nav-label">Workspace</div>
+      <button class="nav-btn active">Loupe and Inspection</button>
+      <button class="nav-btn">Accounts and Credits</button>
+      <button class="nav-btn">Jobs and Guardrails</button>
+      <button class="nav-btn">CDP Bridge Health</button>
+    </div>
+    <div class="nav-group">
+      <div class="nav-label">Endpoints</div>
+      <div style="font-size:12px;color:var(--muted);padding:0 8px;font-family:ui-monospace,monospace;">
+        /mcp (Streamable HTTP)<br>/sse (Legacy SSE)<br>/health
+      </div>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <h1>Loupe Stage and Credit Telemetry</h1>
+      <div class="actions">
+        <button class="btn" onclick="syncFirefox()">Sync Firefox Cookies</button>
+        <button class="btn btn-primary" onclick="refreshHealth()">Refresh Health</button>
+      </div>
+    </header>
+    <section class="stats">
+      <div class="stat"><div class="stat-label">Active Account</div><div class="stat-val" id="acct">--</div></div>
+      <div class="stat"><div class="stat-label">Spend Guard</div><div class="stat-val" id="spend">--</div></div>
+      <div class="stat"><div class="stat-label">Registered Accounts</div><div class="stat-val" id="acctCount">0</div></div>
+      <div class="stat"><div class="stat-label">Server Status</div><div class="stat-val" id="status" style="color:var(--ok);">Healthy</div></div>
+    </section>
+    <section class="loupe-stage">
+      <div class="loupe-bar">
+        <span>3x3 Contact Sheet and A/B Take Diff Preview</span>
+        <span id="stageMeta">Waiting for generated clip</span>
+      </div>
+      <div class="loupe-canvas" id="loupeCanvas">Select a clip from the filmstrip below to inspect stamped keyframes.</div>
+    </section>
+    <section class="filmstrip" id="filmstrip">
+      <div class="clip-tile">
+        <div class="clip-title">No local clips cached yet</div>
+        <div class="clip-meta">Run generate_video or inspect_video_grid</div>
+      </div>
+    </section>
+  </main>
+<script>
+async function refreshHealth() {
+  try {
+    const r = await fetch('/health');
+    const d = await r.json();
+    document.getElementById('acct').textContent = d.active_account || 'unset';
+    document.getElementById('spend').textContent = d.no_spend ? 'Locked (--no-spend)' : 'Cap ' + d.default_max_credits + ' cr';
+    document.getElementById('acctCount').textContent = String(d.account_count || 0);
+  } catch (e) {
+    document.getElementById('status').textContent = 'Offline';
+  }
+}
+async function syncFirefox() {
+  const r = await fetch('/api/accounts/sync', { method: 'POST' });
+  const d = await r.json();
+  document.getElementById('stageMeta').textContent = d.message || 'Sync complete';
+  refreshHealth();
+}
+refreshHealth();
+</script>
+</body>
+</html>
