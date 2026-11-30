@@ -254,18 +254,15 @@ impl ObscuraFlowBridge {
         )
     }
 
-    fn apply_account_route(url: &str, email: Option<&str>, authuser: Option<u32>) -> String {
-        match (authuser, email) {
-            (Some(n), Some(addr)) if n > 0 && url.contains("flow.google.com") => {
-                let enc_url = url
-                    .replace('%', "%25")
-                    .replace(':', "%3A")
-                    .replace('/', "%2F")
-                    .replace('?', "%3F")
-                    .replace('&', "%26")
-                    .replace('=', "%3D");
-                let enc_email = addr.replace('@', "%40");
-                format!("https://accounts.google.com/AccountChooser?Email={enc_email}&continue={enc_url}")
+    fn apply_account_route(url: &str, _email: Option<&str>, authuser: Option<u32>) -> String {
+        match authuser {
+            Some(n) if n > 0 && url.starts_with(FLOW_APP_URL) && !url.contains("/u/") => {
+                let suffix = url.trim_start_matches(FLOW_APP_URL);
+                if suffix.is_empty() {
+                    format!("{FLOW_APP_URL}/u/{n}/")
+                } else {
+                    format!("{FLOW_APP_URL}/u/{n}{suffix}")
+                }
             }
             _ => url.to_string(),
         }
@@ -707,14 +704,30 @@ impl ObscuraFlowBridge {
         })
     }
 
+    fn is_existing_project_uuid(project_id: Option<&str>) -> Option<&str> {
+        let pid = project_id?.trim();
+        if pid.len() == 36 && pid.chars().filter(|&c| c == '-').count() == 4 {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
     pub async fn generate_video_via_obscura(
         &self,
+        project_id: Option<&str>,
         prompt: &str,
         max_credits: u32,
         timeout_secs: u64,
     ) -> FlowResult<OperationHandle> {
         let (_proc, mut cdp, sid, acct_email, authuser) = self.spawn_and_connect().await?;
-        let start_url = Self::apply_account_route(FLOW_APP_URL, acct_email.as_deref(), authuser);
+        let existing_pid = Self::is_existing_project_uuid(project_id);
+        let base_target = if let Some(pid) = existing_pid {
+            format!("{FLOW_APP_URL}/project/{pid}")
+        } else {
+            FLOW_APP_URL.to_string()
+        };
+        let start_url = Self::apply_account_route(&base_target, acct_email.as_deref(), authuser);
         cdp.send("Page.navigate", json!({ "url": start_url }), Some(&sid))
             .await?;
         tokio::time::sleep(Duration::from_secs(6)).await;
@@ -734,21 +747,31 @@ impl ObscuraFlowBridge {
             ));
         }
 
-        // Click New project if present
-        let new_proj = cdp
+        // Dismiss promo banner if visible
+        let _ = cdp
             .eval(
                 &sid,
-                r#"(() => {
-                    const btn = Array.from(document.querySelectorAll('button, a')).find(b => /new\s+project/i.test((b.innerText||'') + ' ' + (b.getAttribute('aria-label')||'')));
-                    if (!btn) return null;
-                    const r = btn.getBoundingClientRect();
-                    return { x: r.x + r.width/2, y: r.y + r.height/2 };
-                })()"#,
+                r#"(() => { const d = document.querySelector('button[aria-label="Dismiss banner"]'); if (d && d.offsetParent !== null) d.click(); })()"#,
             )
-            .await?;
-        if let (Some(x), Some(y)) = (new_proj["x"].as_f64(), new_proj["y"].as_f64()) {
-            cdp.click_xy(&sid, x, y).await?;
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            .await;
+
+        // Only click "New project" if no existing project_id UUID was requested
+        if existing_pid.is_none() {
+            let new_proj = cdp
+                .eval(
+                    &sid,
+                    r#"(() => {
+                        const btn = Array.from(document.querySelectorAll('button, a')).find(b => /new\s+project/i.test((b.innerText||'') + ' ' + (b.getAttribute('aria-label')||'')));
+                        if (!btn) return null;
+                        const r = btn.getBoundingClientRect();
+                        return { x: r.x + r.width/2, y: r.y + r.height/2 };
+                    })()"#,
+                )
+                .await?;
+            if let (Some(x), Some(y)) = (new_proj["x"].as_f64(), new_proj["y"].as_f64()) {
+                cdp.click_xy(&sid, x, y).await?;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
         }
 
         // Focus prompt box via real CDP click, then insert text + dispatch InputEvent for Angular/TipTap
@@ -1049,32 +1072,181 @@ impl FlowTransport for ObscuraFlowBridge {
     }
 
     async fn list_projects(&self) -> FlowResult<Vec<FlowProject>> {
-        let crawl = self.crawl(FLOW_APP_URL).await?;
-        let projects = crawl
-            .links
-            .into_iter()
-            .filter(|l| l.contains("/project/"))
-            .map(|l| FlowProject {
-                project_id: l.split("/project/").nth(1).unwrap_or("unknown").to_string(),
-                title: l,
-                updated_at: chrono::Utc::now().to_rfc3339(),
-                clip_count: 0,
-            })
-            .collect();
+        let (_proc, mut cdp, sid, acct_email, authuser) = self.spawn_and_connect().await?;
+        let start_url = Self::apply_account_route(FLOW_APP_URL, acct_email.as_deref(), authuser);
+        cdp.send("Page.navigate", json!({ "url": start_url }), Some(&sid))
+            .await?;
+
+        // Poll up to 16s for Flow dashboard project cards to hydrate
+        let mut raw = serde_json::Value::Array(Vec::new());
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let url_now = cdp
+                .eval(&sid, "location.href")
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            if url_now.contains("accounts.google.com/v3/signin") || url_now.contains("ServiceLogin") {
+                return Err(FlowError::AuthRequired(
+                    "Session not signed in to flow.google.com; sync Firefox cookies and retry.".into(),
+                ));
+            }
+            let val = cdp
+                .eval(
+                    &sid,
+                    r#"(() => {
+                        const seen = new Set();
+                        const out = [];
+                        const links = Array.from(document.querySelectorAll('a[href*="/project/"], a[aria-label="Open project"]'));
+                        for (const a of links) {
+                            const href = a.href || a.getAttribute('href') || '';
+                            const m = href.match(/\/project\/([0-9a-fA-F-]{16,})/);
+                            if (!m) continue;
+                            const pid = m[1];
+                            if (seen.has(pid)) continue;
+                            seen.add(pid);
+                            let title = (a.innerText || '').trim();
+                            if (!title) {
+                                const card = a.parentElement ? a.parentElement.parentElement : a.parentElement;
+                                if (card) {
+                                    const txt = (card.innerText || '')
+                                        .replace(/\bedit\b|\bdelete\b/gi, '')
+                                        .replace(/\s+/g, ' ')
+                                        .trim();
+                                    if (txt) title = txt;
+                                }
+                            }
+                            out.push({ project_id: pid, title: title || pid });
+                        }
+                        return JSON.stringify(out);
+                    })()"#,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_str().and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok()));
+            if let Some(arr) = val {
+                if arr.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+                    raw = arr;
+                    break;
+                }
+            }
+        }
+
+        let mut projects = Vec::new();
+        if let Some(arr) = raw.as_array() {
+            for item in arr {
+                if let Some(pid) = item["project_id"].as_str() {
+                    projects.push(FlowProject {
+                        project_id: pid.to_string(),
+                        title: item["title"].as_str().unwrap_or(pid).to_string(),
+                        updated_at: chrono::Utc::now().to_rfc3339(),
+                        clip_count: 0,
+                    });
+                }
+            }
+        }
         Ok(projects)
     }
 
     async fn create_project(&self, title: &str) -> FlowResult<FlowProject> {
-        let act = self.act(Some(FLOW_APP_URL), "click", Some("New project"), None, 0).await?;
-        let pid = act
-            .url
-            .split("/project/")
-            .nth(1)
-            .unwrap_or("obscura-project")
-            .to_string();
+        let (_proc, mut cdp, sid, acct_email, authuser) = self.spawn_and_connect().await?;
+        let start_url = Self::apply_account_route(FLOW_APP_URL, acct_email.as_deref(), authuser);
+        cdp.send("Page.navigate", json!({ "url": start_url }), Some(&sid))
+            .await?;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        let _ = cdp
+            .eval(
+                &sid,
+                r#"(() => { const d = document.querySelector('button[aria-label="Dismiss banner"]'); if (d && d.offsetParent !== null) d.click(); })()"#,
+            )
+            .await;
+
+        let new_proj = cdp
+            .eval(
+                &sid,
+                r#"(() => {
+                    const btn = Array.from(document.querySelectorAll('button, a')).find(b => /new\s+project/i.test((b.innerText||'') + ' ' + (b.getAttribute('aria-label')||'')));
+                    if (!btn) return null;
+                    const r = btn.getBoundingClientRect();
+                    return { x: r.x + r.width/2, y: r.y + r.height/2 };
+                })()"#,
+            )
+            .await?;
+        let (Some(x), Some(y)) = (new_proj["x"].as_f64(), new_proj["y"].as_f64()) else {
+            return Err(FlowError::ProtocolDrift(
+                "Could not locate 'New project' button on Flow dashboard".into(),
+            ));
+        };
+        cdp.click_xy(&sid, x, y).await?;
+
+        let mut created_pid: Option<String> = None;
+        for _ in 0..15 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let cur = cdp
+                .eval(&sid, "location.href")
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            if let Some(after) = cur.split("/project/").nth(1) {
+                let clean = after.split(&['?', '#', '/'][..]).next().unwrap_or("");
+                if clean.len() >= 16 {
+                    created_pid = Some(clean.to_string());
+                    break;
+                }
+            }
+        }
+
+        let pid = created_pid.ok_or_else(|| {
+            FlowError::Upstream {
+                message: "Clicked 'New project' but Flow did not navigate to /project/<id> within 15s".into(),
+                charged: ChargeState::No,
+                next_action: NextAction::Retry,
+            }
+        })?;
+
+        let desired_title = title.trim();
+        let mut final_title = desired_title.to_string();
+        if !desired_title.is_empty() && desired_title != "Untitled" {
+            let rename_js = format!(
+                r#"(() => {{
+                    const inp = document.querySelector('input[aria-label="Editable text"]');
+                    if (!inp) return '';
+                    inp.focus();
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                    if (setter) setter.call(inp, {t}); else inp.value = {t};
+                    inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    inp.blur();
+                    return inp.value || '';
+                }})()"#,
+                t = serde_json::to_string(desired_title).unwrap_or_else(|_| "\"\"".into())
+            );
+            if let Ok(v) = cdp.eval(&sid, &rename_js).await {
+                if let Some(s) = v.as_str() {
+                    if !s.is_empty() {
+                        final_title = s.to_string();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        } else {
+            let cur_title = cdp
+                .eval(&sid, r#"document.querySelector('input[aria-label="Editable text"]')?.value || document.title || ''"#)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            if !cur_title.is_empty() {
+                final_title = cur_title;
+            }
+        }
+
         Ok(FlowProject {
             project_id: pid,
-            title: title.to_string(),
+            title: final_title,
             updated_at: chrono::Utc::now().to_rfc3339(),
             clip_count: 0,
         })
@@ -1102,17 +1274,23 @@ impl FlowTransport for ObscuraFlowBridge {
     }
 
     async fn submit_video(&self, req: &GenerateVideoRequest) -> FlowResult<OperationHandle> {
-        self.generate_video_via_obscura(&req.prompt, req.max_credits.unwrap_or(20), 180)
-            .await
+        self.generate_video_via_obscura(
+            Some(req.project_id.as_str()),
+            &req.prompt,
+            req.max_credits.unwrap_or(20),
+            180,
+        )
+        .await
     }
 
     async fn submit_image(&self, req: &GenerateImageRequest) -> FlowResult<OperationHandle> {
-        self.generate_video_via_obscura(&req.prompt, 20, 120)
+        self.generate_video_via_obscura(Some(req.project_id.as_str()), &req.prompt, 20, 120)
             .await
     }
 
     async fn submit_extend(&self, req: &ExtendClipRequest) -> FlowResult<OperationHandle> {
         self.generate_video_via_obscura(
+            None,
             &format!("Extend asset {}: {}", req.source_clip_id, req.prompt),
             req.max_credits.unwrap_or(20),
             180,
@@ -1122,6 +1300,7 @@ impl FlowTransport for ObscuraFlowBridge {
 
     async fn submit_v2v_edit(&self, req: &EditClipV2vRequest) -> FlowResult<OperationHandle> {
         self.generate_video_via_obscura(
+            None,
             &format!("Edit asset {}: {}", req.source_clip_id, req.edit_prompt),
             req.max_credits.unwrap_or(20),
             180,
@@ -1186,6 +1365,14 @@ impl FlowTransport for ResilientObscuraMutator {
         self.obscura.list_assets(project_id).await
     }
     async fn submit_video(&self, req: &GenerateVideoRequest) -> FlowResult<OperationHandle> {
+        // Ingredient uploads require native CDP DOM.setFileInputFiles; route directly to headless Chrome
+        if !req.ingredient_paths.is_empty() {
+            tracing::info!(
+                ingredients = req.ingredient_paths.len(),
+                "Routing ingredient-backed video generation directly to headless Chrome CDP"
+            );
+            return self.chrome.submit_video(req).await;
+        }
         match self.obscura.submit_video(req).await {
             Ok(op) => Ok(op),
             Err(e) if e.charge_state() == ChargeState::No => {

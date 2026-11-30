@@ -7,8 +7,13 @@ use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::browser::{
     SetDownloadBehaviorBehavior, SetDownloadBehaviorParams,
 };
+use chromiumoxide::cdp::browser_protocol::dom::{
+    GetDocumentParams, QuerySelectorParams, SetFileInputFilesParams,
+};
 use chromiumoxide::cdp::browser_protocol::network::CookieParam;
+use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
 use chromiumoxide::cdp::browser_protocol::storage::SetCookiesParams;
+use chromiumoxide::page::ScreenshotParams;
 use flow_auth::CookieJar;
 use flow_core::{ChargeState, FlowError, FlowResult, ModelCatalog, NextAction};
 use futures::StreamExt;
@@ -301,11 +306,68 @@ impl CdpFlowBridge {
         })
     }
 
+    fn is_existing_project_uuid(project_id: Option<&str>) -> Option<&str> {
+        let pid = project_id?.trim();
+        if pid.len() == 36 && pid.chars().filter(|&c| c == '-').count() == 4 {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    fn compose_flow_prompt(
+        prompt: &str,
+        model: Option<&str>,
+        aspect_ratio: Option<&str>,
+        duration_secs: Option<u32>,
+    ) -> String {
+        let mut hints = Vec::new();
+        let lower = prompt.to_lowercase();
+        if let Some(m) = model {
+            let m_clean = match m {
+                "omni-1.2-flash" => "Omni 1.2 Flash",
+                "veo-3.1-lite" => "Veo 3.1 Lite",
+                other => other,
+            };
+            if !lower.contains(&m_clean.to_lowercase()) {
+                hints.push(format!("model: {m_clean}"));
+            }
+        }
+        if let Some(ar) = aspect_ratio {
+            let ar_label = match ar {
+                "portrait9x16" | "9:16" => "9:16 vertical portrait",
+                "landscape16x9" | "16:9" => "16:9 widescreen landscape",
+                "square1x1" | "1:1" => "1:1 square",
+                other => other,
+            };
+            if !lower.contains("9:16") && !lower.contains("16:9") && !lower.contains("1:1") {
+                hints.push(format!("aspect ratio: {ar_label}"));
+            }
+        }
+        if let Some(d) = duration_secs {
+            if !lower.contains(&format!("{d}s")) && !lower.contains(&format!("{d} second")) {
+                hints.push(format!("duration: {d} seconds"));
+            }
+        }
+        if hints.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("Generate 1 video ({}) directly without asking follow-up questions. {}", hints.join(", "), prompt)
+        }
+    }
+
     /// Drives `flow.google.com` in a clean Chrome CDP session (zero `--enable-automation`),
-    /// submits the prompt, waits for the generated `<video>` element, and downloads the MP4 locally.
+    /// navigates to an existing project (or creates one), uploads any ingredient images,
+    /// submits the prompt, auto-approves within `max_credits`, and downloads the MP4 locally.
+    #[allow(clippy::too_many_arguments)]
     async fn generate_video_via_browser(
         &self,
+        project_id: Option<&str>,
         prompt: &str,
+        model: Option<&str>,
+        aspect_ratio: Option<&str>,
+        duration_secs: Option<u32>,
+        ingredient_paths: &[PathBuf],
         max_credits: u32,
         timeout_secs: u64,
     ) -> FlowResult<OperationHandle> {
@@ -322,24 +384,38 @@ impl CdpFlowBridge {
         })?;
         // Inject active account's synced Firefox cookies so multi-account switching works seamlessly
         self.inject_firefox_cookies_jar(&page, jar.as_ref()).await;
-        let start_url = Self::apply_account_route(FLOW_APP_URL, acct_email.as_deref(), authuser);
+        let existing_pid = Self::is_existing_project_uuid(project_id);
+        let base_target = if let Some(pid) = existing_pid {
+            format!("{FLOW_APP_URL}/project/{pid}")
+        } else {
+            FLOW_APP_URL.to_string()
+        };
+        let start_url = Self::apply_account_route(&base_target, acct_email.as_deref(), authuser);
+        tracing::info!(%start_url, existing_pid = ?existing_pid, ingredients = ingredient_paths.len(), "Navigating headless Chrome to Flow");
         let _ = page.goto(start_url).await;
 
-        // 1. Wait up to 90s for Flow workspace (allows user to click account/continue if prompted once)
+        // 1. Wait up to 90s for Flow workspace (dismissing promo banners; only clicking "New project" if no existing project_id was requested)
+        let allow_new_project = existing_pid.is_none();
         let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let mut ready = false;
         while tokio::time::Instant::now() < auth_deadline {
             if let Ok(Some(url)) = page.url().await {
                 if url.starts_with(FLOW_APP_URL) && !url.contains("accounts.google.com") {
-                    // Click "New project" if on dashboard
-                    let state_js = r#"(() => {
-                        const input = document.querySelector('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]');
-                        if (input && input.offsetParent !== null) return 'INPUT_READY';
-                        const btns = Array.from(document.querySelectorAll('button, a'));
-                        const newProj = btns.find(b => /new project|create with flow|get started/i.test((b.innerText || '').trim()));
-                        if (newProj) { newProj.click(); return 'CLICKED_NEW_PROJECT'; }
-                        return 'LOADING';
-                    })()"#;
+                    let state_js = format!(
+                        r#"(() => {{
+                            const dismiss = document.querySelector('button[aria-label="Dismiss banner"]');
+                            if (dismiss && dismiss.offsetParent !== null) {{ dismiss.click(); }}
+                            const input = document.querySelector('[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]');
+                            if (input && input.offsetParent !== null) return 'INPUT_READY';
+                            if ({allow_new}) {{
+                                const btns = Array.from(document.querySelectorAll('button, a'));
+                                const newProj = btns.find(b => /new project|create with flow|get started/i.test((b.innerText || '').trim()));
+                                if (newProj) {{ newProj.click(); return 'CLICKED_NEW_PROJECT'; }}
+                            }}
+                            return 'LOADING';
+                        }})()"#,
+                        allow_new = if allow_new_project { "true" } else { "false" }
+                    );
                     if let Ok(val) = page.evaluate(state_js).await {
                         if let Ok(s) = val.into_value::<String>() {
                             if s == "INPUT_READY" {
@@ -357,6 +433,7 @@ impl CdpFlowBridge {
             let cur_url = page.url().await.ok().flatten().unwrap_or_default();
             let _ = browser.close().await;
             pump.abort();
+            let _ = child.kill();
             return Err(FlowError::AuthRequired(format!(
                 "Flow prompt workspace not ready (current URL: {cur_url}). Complete sign-in in the Flow Chrome window and retry."
             )));
@@ -370,7 +447,84 @@ impl CdpFlowBridge {
             .and_then(|v| v.into_value().ok())
             .unwrap_or_default();
 
+        // 1b. Upload ingredient reference files if provided
+        let valid_ingredients: Vec<String> = ingredient_paths
+            .iter()
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        if !valid_ingredients.is_empty() {
+            // Open the prompt ingredients / upload menu so Flow mounts <input type="file">
+            let _ = page
+                .evaluate(
+                    r#"(() => {
+                        const btn = document.querySelector('button[aria-label="Add ingredients to the prompt box"]')
+                            || document.querySelector('button[aria-label="Add media menu"]');
+                        if (btn) { btn.click(); return true; }
+                        return false;
+                    })()"#,
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+
+            // Check if a menu item like "Upload" needs to be clicked to expose file input
+            let has_input: bool = page
+                .evaluate(r#"Boolean(document.querySelector('input[type="file"]'))"#)
+                .await
+                .ok()
+                .and_then(|v| v.into_value().ok())
+                .unwrap_or(false);
+            if !has_input {
+                let _ = page
+                    .evaluate(
+                        r#"(() => {
+                            const opt = Array.from(document.querySelectorAll('[role="menuitem"], button, li')).find(
+                                el => el.offsetParent !== null && /upload/i.test((el.innerText || '').trim())
+                            );
+                            if (opt) { opt.click(); return true; }
+                            return false;
+                        })()"#,
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+
+            if let Ok(doc) = page.execute(GetDocumentParams::builder().depth(-1).build()).await {
+                if let Ok(q) = page
+                    .execute(
+                        QuerySelectorParams::builder()
+                            .node_id(doc.root.node_id)
+                            .selector(r#"input[type="file"]"#)
+                            .build()
+                            .unwrap(),
+                    )
+                    .await
+                {
+                    if q.node_id.inner() != &0 {
+                        let set_res = page
+                            .execute(
+                                SetFileInputFilesParams::builder()
+                                    .files(valid_ingredients.clone())
+                                    .node_id(q.node_id)
+                                    .build()
+                                    .unwrap(),
+                            )
+                            .await;
+                        tracing::info!(
+                            count = valid_ingredients.len(),
+                            ok = set_res.is_ok(),
+                            "Attached ingredient files via CDP DOM.setFileInputFiles"
+                        );
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    } else {
+                        tracing::warn!("No input[type=file] found for ingredient upload");
+                    }
+                }
+            }
+        }
+
         // 2. Fill prompt & send trusted CDP click on `button[aria-label="Start generation"]`
+        let effective_prompt = Self::compose_flow_prompt(prompt, model, aspect_ratio, duration_secs);
         let fill_js = format!(
             r#"(() => {{
                 const promptText = {prompt_json};
@@ -386,9 +540,9 @@ impl CdpFlowBridge {
                     document.execCommand('insertText', false, promptText);
                     el.dispatchEvent(new InputEvent('input', {{ bubbles: true, data: promptText }}));
                 }}
-                return 'FILLED';
+                return (el.innerText || el.value || '').trim().length > 0 ? 'FILLED' : 'EMPTY';
             }})()"#,
-            prompt_json = serde_json::to_string(prompt).unwrap_or_else(|_| "\"\"".into())
+            prompt_json = serde_json::to_string(&effective_prompt).unwrap_or_else(|_| "\"\"".into())
         );
 
         let fill_state = page
@@ -403,12 +557,39 @@ impl CdpFlowBridge {
             pump.abort();
             let _ = child.kill();
             return Err(FlowError::ProtocolDrift(format!(
-                "Could not locate Flow prompt input (state={fill_state})"
+                "Could not locate or fill Flow prompt input (state={fill_state})"
             )));
         }
 
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let submit_state = if let Ok(btn) = page.find_element(r#"button[aria-label="Start generation"]"#).await {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let btn_disabled: bool = page
+            .evaluate(
+                r#"(() => {
+                    const b = document.querySelector('button[aria-label="Start generation"]');
+                    if (!b) return true;
+                    return !!b.disabled || b.getAttribute('aria-disabled') === 'true';
+                })()"#,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(false);
+
+        let submit_state = if btn_disabled {
+            // Fallback: press Enter inside the focused prompt textbox
+            let _ = page
+                .evaluate(
+                    r#"(() => {
+                        const el = document.querySelector('[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]');
+                        if (el) {
+                            el.focus();
+                            el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+                        }
+                    })()"#,
+                )
+                .await;
+            "START_BTN_DISABLED_ENTER_FALLBACK".to_string()
+        } else if let Ok(btn) = page.find_element(r#"button[aria-label="Start generation"]"#).await {
             if btn.click().await.is_ok() {
                 "TRUSTED_CLICK_START_GENERATION".to_string()
             } else {
@@ -458,13 +639,18 @@ impl CdpFlowBridge {
                     .evaluate(
                         r#"(() => {
                             const txt = document.body.innerText || '';
-                            const m = txt.match(/costing\s+(\d+)\s+credits?/i);
-                            const btn = Array.from(document.querySelectorAll('*')).find(
-                                el => el.children.length === 0 && (el.textContent || '').trim() === 'Approve' && el.getBoundingClientRect().width > 0
-                            );
+                            const matches = Array.from(txt.matchAll(/costing\s+(\d+)\s+credits?/gi));
+                            const lastM = matches.length ? matches[matches.length - 1] : null;
+                            const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => {
+                                const r = el.getBoundingClientRect();
+                                if (r.width <= 0 || r.height <= 0) return false;
+                                const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                                return /^(check\s*)?approve$/i.test(t) && !/always/i.test(t);
+                            });
+                            const btn = btns.length ? btns[btns.length - 1] : null;
                             if (!btn) return JSON.stringify({ hasBtn: false });
                             btn.setAttribute('data-flow-mcp-approve', '1');
-                            return JSON.stringify({ hasBtn: true, credits: m ? parseInt(m[1], 10) : 0 });
+                            return JSON.stringify({ hasBtn: true, credits: lastM ? parseInt(lastM[1], 10) : 0 });
                         })()"#,
                     )
                     .await
@@ -487,6 +673,7 @@ impl CdpFlowBridge {
                             if let Ok(abtn) = page.find_element(r#"[data-flow-mcp-approve="1"]"#).await {
                                 let _ = abtn.click().await;
                                 approved_once = true;
+                                tracing::info!(live_credits, "Auto-approved Flow credit confirmation prompt");
                             }
                         }
                     }
@@ -622,12 +809,47 @@ impl CdpFlowBridge {
         }
 
         let Some(video_url) = new_video_url else {
+            // Capture automatic failure screenshot + DOM snapshot for instant post-mortem debugging
+            let _ = tokio::fs::create_dir_all(&self.config.cache_dir).await;
+            let shot_path = self.config.cache_dir.join(format!("timeout_{op_id}.png"));
+            let dom_path = self.config.cache_dir.join(format!("timeout_{op_id}.txt"));
+            let cur_url = page.url().await.ok().flatten().unwrap_or_default();
+            let _ = page
+                .save_screenshot(
+                    ScreenshotParams::builder()
+                        .format(CaptureScreenshotFormat::Png)
+                        .full_page(false)
+                        .build(),
+                    &shot_path,
+                )
+                .await;
+            let dom_text: String = page
+                .evaluate(r#"document.body ? (document.body.innerText || '') : ''"#)
+                .await
+                .ok()
+                .and_then(|v| v.into_value::<String>().ok())
+                .unwrap_or_default();
+            let dom_dump = format!("URL: {cur_url}\nSUBMIT_STATE: {submit_state}\nAPPROVED: {approved_once}\n\n{dom_text}");
+            let _ = tokio::fs::write(&dom_path, &dom_dump).await;
+            let tail: String = dom_text
+                .chars()
+                .rev()
+                .take(260)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
             let _ = browser.close().await;
             pump.abort();
             let _ = child.kill();
             return Err(FlowError::Upstream {
-                message: format!("Timed out after {timeout_secs}s waiting for Flow video element (submit_state={submit_state})."),
-                charged: ChargeState::Maybe,
+                message: format!(
+                    "Timed out after {timeout_secs}s waiting for Flow video element (submit_state={submit_state}, approved={approved_once}, url={cur_url}, screenshot={}, dom_dump={}). Page tail: {}",
+                    shot_path.display(),
+                    dom_path.display(),
+                    tail.replace('\n', " ")
+                ),
+                charged: if approved_once { ChargeState::Maybe } else { ChargeState::No },
                 next_action: NextAction::Reconcile,
             });
         };
@@ -725,19 +947,61 @@ impl FlowTransport for CdpFlowBridge {
     }
 
     async fn submit_video(&self, req: &GenerateVideoRequest) -> FlowResult<OperationHandle> {
-        self.generate_video_via_browser(&req.prompt, req.max_credits.unwrap_or(30), 240).await
+        let ar = format!("{:?}", req.aspect_ratio).to_lowercase();
+        self.generate_video_via_browser(
+            Some(req.project_id.as_str()),
+            &req.prompt,
+            Some(req.model.as_str()),
+            Some(ar.as_str()),
+            Some(req.duration_secs),
+            &req.ingredient_paths,
+            req.max_credits.unwrap_or(30),
+            240,
+        )
+        .await
     }
 
     async fn submit_image(&self, req: &GenerateImageRequest) -> FlowResult<OperationHandle> {
-        self.generate_video_via_browser(&req.prompt, 0, 120).await
+        let ar = format!("{:?}", req.aspect_ratio).to_lowercase();
+        self.generate_video_via_browser(
+            Some(req.project_id.as_str()),
+            &req.prompt,
+            Some(req.model.as_str()),
+            Some(ar.as_str()),
+            None,
+            &[],
+            0,
+            120,
+        )
+        .await
     }
 
     async fn submit_extend(&self, req: &ExtendClipRequest) -> FlowResult<OperationHandle> {
-        self.generate_video_via_browser(&req.prompt, req.max_credits.unwrap_or(30), 240).await
+        self.generate_video_via_browser(
+            None,
+            &req.prompt,
+            None,
+            None,
+            Some(req.duration_secs),
+            &[],
+            req.max_credits.unwrap_or(30),
+            240,
+        )
+        .await
     }
 
     async fn submit_v2v_edit(&self, req: &EditClipV2vRequest) -> FlowResult<OperationHandle> {
-        self.generate_video_via_browser(&req.edit_prompt, req.max_credits.unwrap_or(30), 240).await
+        self.generate_video_via_browser(
+            None,
+            &req.edit_prompt,
+            None,
+            None,
+            None,
+            &[],
+            req.max_credits.unwrap_or(30),
+            240,
+        )
+        .await
     }
 
     async fn poll_operation(&self, operation_id: &str) -> FlowResult<OperationHandle> {

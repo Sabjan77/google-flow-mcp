@@ -267,6 +267,31 @@ impl FlowApp {
                     Err(e) => ToolOutput::err(json!(e.to_structured())),
                 }
             }
+            "list_projects" => match self.obscura.list_projects().await {
+                Ok(projects) => ToolOutput::ok(json!({
+                    "count": projects.len(),
+                    "projects": projects
+                })),
+                Err(e) => ToolOutput::err(json!(e.to_structured())),
+            },
+            "create_project" => {
+                let title = args["title"].as_str().unwrap_or("Untitled");
+                match self.obscura.create_project(title).await {
+                    Ok(project) => ToolOutput::ok(json!(project)),
+                    Err(e) => ToolOutput::err(json!(e.to_structured())),
+                }
+            }
+            "list_assets" => {
+                let pid = args["project_id"].as_str().unwrap_or("");
+                match self.obscura.list_assets(pid).await {
+                    Ok(assets) => ToolOutput::ok(json!({
+                        "project_id": pid,
+                        "count": assets.len(),
+                        "assets": assets
+                    })),
+                    Err(e) => ToolOutput::err(json!(e.to_structured())),
+                }
+            }
             "list_models" => ToolOutput::ok(json!(self.catalog)),
             "quote_generation" => match serde_json::from_value::<QuoteArgs>(args) {
                 Ok(q) => match self.catalog.quote(&q.model, q.duration_secs, &q.resolution) {
