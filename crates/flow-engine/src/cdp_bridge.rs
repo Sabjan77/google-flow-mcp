@@ -1429,7 +1429,7 @@ impl FlowTransport for CdpFlowBridge {
             Some(req.duration_secs),
             &req.ingredient_paths,
             req.max_credits.unwrap_or(30),
-            240,
+            480,
         )
         .await
     }
@@ -1458,7 +1458,7 @@ impl FlowTransport for CdpFlowBridge {
             Some(req.duration_secs),
             &[],
             req.max_credits.unwrap_or(30),
-            240,
+            480,
         )
         .await
     }
@@ -1472,7 +1472,7 @@ impl FlowTransport for CdpFlowBridge {
             None,
             &[],
             req.max_credits.unwrap_or(30),
-            240,
+            480,
         )
         .await
     }

@@ -1636,7 +1636,7 @@ impl FlowTransport for ObscuraFlowBridge {
             Some(req.project_id.as_str()),
             &req.prompt,
             req.max_credits.unwrap_or(20),
-            180,
+            480,
         )
         .await
     }
@@ -1651,7 +1651,7 @@ impl FlowTransport for ObscuraFlowBridge {
             None,
             &format!("Extend asset {}: {}", req.source_clip_id, req.prompt),
             req.max_credits.unwrap_or(20),
-            180,
+            480,
         )
         .await
     }
@@ -1661,7 +1661,7 @@ impl FlowTransport for ObscuraFlowBridge {
             None,
             &format!("Edit asset {}: {}", req.source_clip_id, req.edit_prompt),
             req.max_credits.unwrap_or(20),
-            180,
+            480,
         )
         .await
     }
