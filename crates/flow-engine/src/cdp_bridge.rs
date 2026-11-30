@@ -454,7 +454,32 @@ impl CdpFlowBridge {
         valid_files: &[String],
         prefer_prompt_box: bool,
     ) -> (bool, String, String) {
-        let mut clicked_step = String::new();
+        // Hook HTMLInputElement.prototype.click so detached dynamically created <input type="file"> nodes are appended to DOM
+        let _ = page
+            .evaluate(
+                r#"(() => {
+                    window.__flowMcpInput = null;
+                    if (!window.__flowMcpHooked) {
+                        window.__flowMcpHooked = true;
+                        const origClick = HTMLInputElement.prototype.click;
+                        HTMLInputElement.prototype.click = function() {
+                            if (this.type === 'file') {
+                                window.__flowMcpInput = this;
+                                this.setAttribute('data-flow-mcp-file', '1');
+                                if (!this.isConnected) {
+                                    this.style.display = 'none';
+                                    document.body.appendChild(this);
+                                }
+                                return;
+                            }
+                            return origClick.apply(this, arguments);
+                        };
+                    }
+                })()"#,
+            )
+            .await;
+
+        let mut clicked_step: String;
 
         // Check if an <input type="file"> is already in DOM; if not, click the appropriate menu button
         let check_input_js = r#"(() => {
@@ -545,7 +570,7 @@ impl CdpFlowBridge {
                 .execute(
                     QuerySelectorParams::builder()
                         .node_id(doc.root.node_id)
-                        .selector(r#"input[type="file"]"#)
+                        .selector(r#"input[data-flow-mcp-file="1"], input[type="file"]"#)
                         .build()
                         .unwrap(),
                 )
@@ -567,7 +592,7 @@ impl CdpFlowBridge {
                         let _ = page
                             .evaluate(
                                 r#"(() => {
-                                    const inp = document.querySelector('input[type="file"]');
+                                    const inp = window.__flowMcpInput || document.querySelector('input[data-flow-mcp-file="1"], input[type="file"]');
                                     if (inp) {
                                         inp.dispatchEvent(new Event('input', { bubbles: true }));
                                         inp.dispatchEvent(new Event('change', { bubbles: true }));
@@ -677,30 +702,63 @@ impl CdpFlowBridge {
         tracing::info!(%start_url, existing_pid = ?existing_pid, ingredients = ingredient_paths.len(), "Navigating headless Chrome to Flow");
         let _ = page.goto(start_url).await;
 
-        // 1. Wait up to 90s for Flow workspace (dismissing promo banners; only clicking "New project" if no existing project_id was requested)
+        // 1. Wait up to 90s for Flow workspace (dismissing promo banners; completing /about passive SSO;
+        // only clicking "New project" if no existing project_id was requested)
         let allow_new_project = existing_pid.is_none();
         let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let mut ready = false;
+        let mut clicked_about_once = false;
         while tokio::time::Instant::now() < auth_deadline {
             if let Ok(Some(url)) = page.url().await {
                 if url.starts_with(FLOW_APP_URL) && !url.contains("accounts.google.com") {
+                    // If passive SSO bounced us to dashboard while an existing project_id was requested, jump straight to it
+                    if let Some(pid) = existing_pid {
+                        if !url.contains("/about") && !url.contains(pid) {
+                            let target = Self::apply_account_route(
+                                &format!("{FLOW_APP_URL}/project/{pid}"),
+                                acct_email.as_deref(),
+                                authuser,
+                            );
+                            let _ = page.goto(target).await;
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            continue;
+                        }
+                    }
+
                     let state_js = format!(
                         r#"(() => {{
                             const dismiss = document.querySelector('button[aria-label="Dismiss banner"]');
                             if (dismiss && dismiss.offsetParent !== null) {{ dismiss.click(); }}
+                            if (location.pathname.startsWith('/about')) {{
+                                if (!{clicked_about}) {{
+                                    const signIn = document.querySelector('a[aria-label="Sign in"][href*="passive="]');
+                                    if (signIn && signIn.href) {{ location.href = signIn.href; return 'NAV_PASSIVE_SIGNIN'; }}
+                                    const cta = Array.from(document.querySelectorAll('button, a')).find(
+                                        b => /create with google flow|create with flow|try in google flow|get started/i.test((b.innerText || '').trim())
+                                    );
+                                    if (cta) {{ cta.click(); return 'CLICKED_ABOUT_CTA'; }}
+                                }}
+                                return 'ON_ABOUT';
+                            }}
                             const input = document.querySelector('[contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]');
                             if (input && input.offsetParent !== null) return 'INPUT_READY';
                             if ({allow_new}) {{
                                 const btns = Array.from(document.querySelectorAll('button, a'));
-                                const newProj = btns.find(b => /new project|create with flow|get started/i.test((b.innerText || '').trim()));
+                                const newProj = btns.find(b => /new project/i.test((b.innerText || '').trim()));
                                 if (newProj) {{ newProj.click(); return 'CLICKED_NEW_PROJECT'; }}
                             }}
                             return 'LOADING';
                         }})()"#,
-                        allow_new = if allow_new_project { "true" } else { "false" }
+                        allow_new = if allow_new_project { "true" } else { "false" },
+                        clicked_about = if clicked_about_once { "true" } else { "false" }
                     );
                     if let Ok(val) = page.evaluate(state_js).await {
                         if let Ok(s) = val.into_value::<String>() {
+                            if s == "NAV_PASSIVE_SIGNIN" || s == "CLICKED_ABOUT_CTA" {
+                                clicked_about_once = true;
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                                continue;
+                            }
                             if s == "INPUT_READY" {
                                 ready = true;
                                 break;
