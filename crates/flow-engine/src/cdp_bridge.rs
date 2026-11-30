@@ -623,12 +623,25 @@ impl CdpFlowBridge {
                     .evaluate(
                         r#"(() => {
                             const opts = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li, label'));
-                            const opt = opts.find(el => {
+                            const isUploadsTab = (t) => /^(drive_folder_upload\s*)?uploads$/i.test(t);
+                            const norm = (el) => ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+                            let opt = opts.find(el => {
                                 const r = el.getBoundingClientRect();
                                 if (r.width <= 0 || r.height <= 0) return false;
-                                return /upload|from device|computer|import/i.test((el.innerText || el.getAttribute('aria-label') || '').trim());
+                                const t = norm(el);
+                                if (isUploadsTab(t)) return false;
+                                return /upload\s+(image|video|media|file|from)|from\s+device|from\s+computer|^upload$/i.test(t);
                             });
-                            if (opt) { opt.click(); return 'CLICKED_SUBMENU:' + (opt.innerText || '').trim().slice(0, 40); }
+                            if (!opt) {
+                                opt = opts.find(el => {
+                                    const r = el.getBoundingClientRect();
+                                    if (r.width <= 0 || r.height <= 0) return false;
+                                    const t = norm(el);
+                                    if (isUploadsTab(t)) return false;
+                                    return /\bupload\b|from device|computer|import/i.test(t);
+                                });
+                            }
+                            if (opt) { opt.click(); return 'CLICKED_SUBMENU:' + norm(opt).slice(0, 48); }
                             return 'NO_SUBMENU';
                         })()"#,
                     )
@@ -646,6 +659,66 @@ impl CdpFlowBridge {
                     .ok()
                     .and_then(|v| v.into_value().ok())
                     .unwrap_or_default();
+            }
+
+            // If still no file input, try the alternate menu button (e.g. Add media menu -> Upload image)
+            if accept_str.is_empty() {
+                let fb_js = format!(
+                    r#"(() => {{
+                        const f = document.querySelector({fallback});
+                        if (f && f.offsetParent !== null) {{ f.click(); return 'CLICKED_ALT_MENU'; }}
+                        return 'NO_ALT_MENU';
+                    }})()"#,
+                    fallback = serde_json::to_string(fallback_sel).unwrap(),
+                );
+                let alt_step: String = page
+                    .evaluate(fb_js)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_value().ok())
+                    .unwrap_or_default();
+                clicked_step.push_str(" -> ");
+                clicked_step.push_str(&alt_step);
+                tokio::time::sleep(Duration::from_millis(900)).await;
+
+                accept_str = page
+                    .evaluate(check_input_js)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_value().ok())
+                    .unwrap_or_default();
+
+                if accept_str.is_empty() && alt_step == "CLICKED_ALT_MENU" {
+                    let alt_sub: String = page
+                        .evaluate(
+                            r#"(() => {
+                                const opts = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li, label'));
+                                const norm = (el) => ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '')).replace(/\s+/g, ' ').trim();
+                                const opt = opts.find(el => {
+                                    const r = el.getBoundingClientRect();
+                                    if (r.width <= 0 || r.height <= 0) return false;
+                                    const t = norm(el);
+                                    if (/^(drive_folder_upload\s*)?uploads$/i.test(t)) return false;
+                                    return /\bupload\b|from device|computer|import/i.test(t);
+                                });
+                                if (opt) { opt.click(); return 'CLICKED_ALT_SUB:' + norm(opt).slice(0, 48); }
+                                return 'NO_ALT_SUB';
+                            })()"#,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_value().ok())
+                        .unwrap_or_default();
+                    clicked_step.push_str(" -> ");
+                    clicked_step.push_str(&alt_sub);
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    accept_str = page
+                        .evaluate(check_input_js)
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_value().ok())
+                        .unwrap_or_default();
+                }
             }
         } else {
             clicked_step = "INPUT_ALREADY_PRESENT".into();
@@ -1093,10 +1166,20 @@ impl CdpFlowBridge {
             .and_then(|v| v.into_value::<usize>().ok())
             .unwrap_or(0);
 
+        let prev_cancel_count: usize = page
+            .evaluate(
+                r#"((document.body && document.body.innerText) || '').match(/video generation was cancelled|confirmation prompt timed out/gi)?.length || 0"#,
+            )
+            .await
+            .ok()
+            .and_then(|v| v.into_value::<usize>().ok())
+            .unwrap_or(0);
+
         let gen_deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
         let mut new_video_url: Option<String> = None;
         let mut downloaded_mp4: Option<PathBuf> = None;
         let mut approved_once = false;
+        let mut logged_missing_approve = false;
         while tokio::time::Instant::now() < gen_deadline {
             // If a Prohibited Use Policy / Rights modal popped up after submit, accept it and re-click Start generation
             if Self::dismiss_policy_modal(&page).await {
@@ -1111,19 +1194,52 @@ impl CdpFlowBridge {
                 let approve_check = page
                     .evaluate(
                         r#"(() => {
-                            const txt = document.body.innerText || '';
+                            const txt = document.body ? (document.body.innerText || '') : '';
                             const matches = Array.from(txt.matchAll(/costing\s+(\d+)\s+credits?/gi));
                             const lastM = matches.length ? matches[matches.length - 1] : null;
-                            const btns = Array.from(document.querySelectorAll('button, [role="button"]')).filter(el => {
+                            const allEls = [];
+                            const walk = (root) => {
+                                if (!root) return;
+                                for (const el of root.querySelectorAll('button, [role="button"], a, [tabindex]')) {
+                                    allEls.push(el);
+                                }
+                                for (const el of root.querySelectorAll('*')) {
+                                    if (el.shadowRoot) walk(el.shadowRoot);
+                                }
+                            };
+                            walk(document);
+                            const isEnabled = (el) => {
+                                if (el.disabled) return false;
+                                if ((el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+                                return true;
+                            };
+                            const btns = allEls.filter(el => {
                                 const r = el.getBoundingClientRect();
                                 if (r.width <= 0 || r.height <= 0) return false;
-                                const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                                return /^(check\s*)?approve$/i.test(t) && !/always/i.test(t);
+                                if (!isEnabled(el)) return false;
+                                const raw = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                                const aria = (el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                                if (/always|reject|cancel/i.test(raw) || /always|reject|cancel/i.test(aria)) return false;
+                                return /^(check(_circle)?\s*)?approve$/i.test(raw) || /^approve$/i.test(aria);
                             });
                             const btn = btns.length ? btns[btns.length - 1] : null;
-                            if (!btn) return JSON.stringify({ hasBtn: false });
+                            if (!btn) {
+                                const hasPrompt = /would you like me to kick off/i.test(txt.slice(-1500));
+                                return JSON.stringify({ hasBtn: false, hasPrompt, enabledCount: 0 });
+                            }
+                            for (const prev of document.querySelectorAll('[data-flow-mcp-approve="1"]')) {
+                                prev.removeAttribute('data-flow-mcp-approve');
+                            }
+                            btn.scrollIntoView({ block: 'center', inline: 'center' });
                             btn.setAttribute('data-flow-mcp-approve', '1');
-                            return JSON.stringify({ hasBtn: true, credits: lastM ? parseInt(lastM[1], 10) : 0 });
+                            const label = (btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+                            return JSON.stringify({
+                                hasBtn: true,
+                                credits: lastM ? parseInt(lastM[1], 10) : 0,
+                                tag: btn.tagName,
+                                label,
+                                enabledCount: btns.length
+                            });
                         })()"#,
                     )
                     .await
@@ -1143,14 +1259,90 @@ impl CdpFlowBridge {
                                     max_allowed: max_credits,
                                 });
                             }
+                            let mut click_method = "none";
                             if let Ok(abtn) = page.find_element(r#"[data-flow-mcp-approve="1"]"#).await {
-                                let _ = abtn.click().await;
-                                approved_once = true;
-                                tracing::info!(live_credits, "Auto-approved Flow credit confirmation prompt");
+                                if abtn.click().await.is_ok() {
+                                    click_method = "cdp_click";
+                                }
                             }
+                            // Also verify & fall back to direct JS click if button is still active or inside shadow DOM
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            let js_fallback: bool = page
+                                .evaluate(
+                                    r#"(() => {
+                                        const el = document.querySelector('[data-flow-mcp-approve="1"]');
+                                        if (!el) return false;
+                                        if (el.disabled || (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true') return false;
+                                        el.click();
+                                        return true;
+                                    })()"#,
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| v.into_value::<bool>().ok())
+                                .unwrap_or(false);
+                            if js_fallback && click_method == "none" {
+                                click_method = "js_click";
+                            }
+                            approved_once = true;
+                            tracing::info!(
+                                live_credits,
+                                click_method,
+                                js_fallback,
+                                label = v["label"].as_str().unwrap_or(""),
+                                "Auto-approved Flow credit confirmation prompt"
+                            );
+                        } else if v["hasPrompt"].as_bool() == Some(true) && !logged_missing_approve {
+                            logged_missing_approve = true;
+                            tracing::warn!("Flow credit confirmation text visible but no enabled Approve button matched yet");
                         }
                     }
                 }
+            }
+
+            // Fail fast if Flow explicitly cancelled this generation (e.g. confirmation prompt timed out)
+            let cur_cancel_count: usize = page
+                .evaluate(
+                    r#"((document.body && document.body.innerText) || '').match(/video generation was cancelled|confirmation prompt timed out/gi)?.length || 0"#,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.into_value::<usize>().ok())
+                .unwrap_or(prev_cancel_count);
+            if cur_cancel_count > prev_cancel_count {
+                let op_id = format!("op_{}", Uuid::new_v4().simple());
+                let _ = tokio::fs::create_dir_all(&self.config.cache_dir).await;
+                let shot_path = self.config.cache_dir.join(format!("cancelled_{op_id}.png"));
+                let dom_path = self.config.cache_dir.join(format!("cancelled_{op_id}.txt"));
+                let cur_url = page.url().await.ok().flatten().unwrap_or_default();
+                let _ = page
+                    .save_screenshot(
+                        ScreenshotParams::builder()
+                            .format(CaptureScreenshotFormat::Png)
+                            .full_page(false)
+                            .build(),
+                        &shot_path,
+                    )
+                    .await;
+                let dom_text: String = page
+                    .evaluate(r#"document.body ? (document.body.innerText || '') : ''"#)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_value::<String>().ok())
+                    .unwrap_or_default();
+                let _ = tokio::fs::write(&dom_path, format!("URL: {cur_url}\nAPPROVED: {approved_once}\n\n{dom_text}")).await;
+                let _ = browser.close().await;
+                pump.abort();
+                let _ = child.kill();
+                return Err(FlowError::Upstream {
+                    message: format!(
+                        "Flow cancelled the video generation (approved={approved_once}, url={cur_url}, screenshot={}, dom_dump={}).",
+                        shot_path.display(),
+                        dom_path.display()
+                    ),
+                    charged: ChargeState::No,
+                    next_action: NextAction::Retry,
+                });
             }
 
             let cur: Vec<String> = page
