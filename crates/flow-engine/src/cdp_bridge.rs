@@ -255,15 +255,20 @@ impl CdpFlowBridge {
         }
     }
 
-    /// Launches headed Chrome to `https://flow.google.com`, injects Firefox cookies, and waits until signed in.
+    /// Launches headed Chrome to `https://flow.google.com` using an isolated per-account profile
+    /// (zero `--enable-automation`, zero Firefox cookie overwrite) and waits until signed in.
+    /// Writes `<profile_dir>/.direct_auth_ok` so subsequent headless runs use Chrome's native DBSC session.
     pub async fn interactive_login(&self, timeout_secs: u64) -> FlowResult<String> {
         let (jar, profile_dir) = self.resolve_active_jar();
+        let acct_email = jar
+            .as_ref()
+            .and_then(|j| j.account_email.clone())
+            .unwrap_or_else(|| "default".into());
         let (mut browser, pump, mut child) = self.launch_clean_chrome(true, &profile_dir).await?;
 
         let page = browser.new_page("about:blank").await.map_err(|e| {
             FlowError::AuthRequired(format!("Failed opening tab: {e}"))
         })?;
-        self.inject_firefox_cookies_jar(&page, jar.as_ref()).await;
         let _ = page.goto(FLOW_APP_URL).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
@@ -271,13 +276,16 @@ impl CdpFlowBridge {
 
         while tokio::time::Instant::now() < deadline {
             if let Ok(Some(url)) = page.url().await {
-                if url.starts_with(FLOW_APP_URL) && !url.contains("accounts.google.com") {
+                if url.starts_with(FLOW_APP_URL)
+                    && !url.contains("accounts.google.com")
+                    && !url.contains("/about")
+                {
                     let check = page
                         .evaluate(
                             r#"(() => {
                                 const av = document.querySelector('a[aria-label*="Google Account"], [data-ogsr-up], img[alt*="Google Account"]');
                                 if (av) return av.getAttribute('aria-label') || av.getAttribute('alt') || 'signed-in';
-                                const hasInput = document.querySelector('textarea, [contenteditable="true"]');
+                                const hasInput = document.querySelector('textarea, [contenteditable="true"], button[aria-label="Add media menu"]');
                                 return hasInput ? 'flow-workspace-ready' : '';
                             })()"#,
                         )
@@ -292,6 +300,21 @@ impl CdpFlowBridge {
                     }
                 }
             }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+
+        if let Some(ref label) = authenticated_label {
+            let marker = profile_dir.join(".direct_auth_ok");
+            let _ = tokio::fs::write(
+                &marker,
+                format!(
+                    "account={acct_email}\nlabel={label}\nsigned_in_at={}\n",
+                    chrono::Utc::now().to_rfc3339()
+                ),
+            )
+            .await;
+            tracing::info!(account = %acct_email, marker = %marker.display(), "Saved direct Google Chrome session marker");
+            // Give Chrome 2s to flush its native Cookies/DBSC SQLite DB cleanly before closing
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
 
@@ -690,15 +713,21 @@ impl CdpFlowBridge {
             charged: ChargeState::No,
             next_action: NextAction::Retry,
         })?;
-        // Inject active account's synced Firefox cookies so multi-account switching works seamlessly
-        self.inject_firefox_cookies_jar(&page, jar.as_ref()).await;
+        let has_direct_auth = profile_dir.join(".direct_auth_ok").exists();
+        if !has_direct_auth {
+            // Only inject Firefox cookies when this Chrome profile hasn't completed direct Google sign-in
+            self.inject_firefox_cookies_jar(&page, jar.as_ref()).await;
+        } else {
+            tracing::info!(profile = %profile_dir.display(), "Using native direct Google Chrome session (skipping Firefox cookie overwrite)");
+        }
         let existing_pid = Self::is_existing_project_uuid(project_id);
         let base_target = if let Some(pid) = existing_pid {
             format!("{FLOW_APP_URL}/project/{pid}")
         } else {
             FLOW_APP_URL.to_string()
         };
-        let start_url = Self::apply_account_route(&base_target, acct_email.as_deref(), authuser);
+        let effective_authuser = if has_direct_auth { Some(0) } else { authuser };
+        let start_url = Self::apply_account_route(&base_target, acct_email.as_deref(), effective_authuser);
         tracing::info!(%start_url, existing_pid = ?existing_pid, ingredients = ingredient_paths.len(), "Navigating headless Chrome to Flow");
         let _ = page.goto(start_url).await;
 

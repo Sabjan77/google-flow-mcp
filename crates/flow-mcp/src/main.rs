@@ -228,14 +228,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Switched active account to: {active}");
         }
         Commands::Login { timeout_secs } => {
+            let downloads_dir = std::env::var("FLOW_DOWNLOADS_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| state_dir.join("downloads"));
             let bridge = flow_engine::CdpFlowBridge::new(flow_engine::CdpBridgeConfig {
                 profile_dir: state_dir.join("cdp-profile"),
+                cache_dir: state_dir.join("cache"),
+                downloads_dir,
                 headless: false,
+                port: 9246,
+                state_dir: Some(state_dir.clone()),
                 ..Default::default()
             });
-            println!("Opening Chrome for https://flow.google.com sign-in (timeout {}s)...", timeout_secs);
+            println!("Opening Chrome for direct https://flow.google.com sign-in (timeout {}s)...", timeout_secs);
             let label = bridge.interactive_login(timeout_secs).await?;
-            println!("Authenticated Flow CDP session: {label}");
+            println!("Authenticated direct Flow Chrome session: {label}");
         }
         Commands::Doctor => {
             let obscura_bin = state_dir.join("bin").join(if cfg!(windows) { "obscura.exe" } else { "obscura" });

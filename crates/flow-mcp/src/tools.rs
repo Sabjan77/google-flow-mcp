@@ -20,10 +20,11 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Canonical 28-tool registry metadata (7 domains) exposed over MCP.
+/// Canonical 29-tool registry metadata (7 domains) exposed over MCP.
 pub const TOOL_NAMES: &[&str] = &[
-    // 1. Auth & Accounts (4)
+    // 1. Auth & Accounts (5)
     "auth_status",
+    "auth_login",
     "auth_sync_firefox",
     "auth_switch_account",
     "get_credits",
@@ -285,6 +286,20 @@ impl FlowApp {
                 Ok(data) => ToolOutput::ok(json!({ "registry": data, "no_spend": self.policy.no_spend })),
                 Err(e) => ToolOutput::err(json!(e.to_structured())),
             },
+            "auth_login" => {
+                let timeout_secs = args
+                    .get("timeout_secs")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(180);
+                match self.chrome.interactive_login(timeout_secs).await {
+                    Ok(label) => ToolOutput::ok(json!({
+                        "status": "authenticated",
+                        "direct_google_auth": true,
+                        "label": label
+                    })),
+                    Err(e) => ToolOutput::err(json!(e.to_structured())),
+                }
+            }
             "auth_sync_firefox" => match sync_all_firefox_accounts(&self.state_dir).await {
                 Ok(res) => ToolOutput::ok(json!(res)),
                 Err(e) => ToolOutput::err(json!(e.to_structured())),
