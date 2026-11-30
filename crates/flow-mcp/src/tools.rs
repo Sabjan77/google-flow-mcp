@@ -150,7 +150,13 @@ impl FlowApp {
         let cache_dir = state_dir.join("cache");
         let downloads_dir = std::env::var("FLOW_DOWNLOADS_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| state_dir.join("downloads"));
+            .unwrap_or_else(|_| {
+                if cfg!(windows) {
+                    PathBuf::from(r"C:\downloads")
+                } else {
+                    state_dir.join("downloads")
+                }
+            });
         let _ = std::fs::create_dir_all(&cache_dir);
         let _ = std::fs::create_dir_all(&downloads_dir);
         let cookies = load_active_account_cookies(&state_dir)

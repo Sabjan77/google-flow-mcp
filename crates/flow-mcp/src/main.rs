@@ -230,7 +230,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Login { timeout_secs } => {
             let downloads_dir = std::env::var("FLOW_DOWNLOADS_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| state_dir.join("downloads"));
+                .unwrap_or_else(|_| {
+                    if cfg!(windows) {
+                        PathBuf::from(r"C:\downloads")
+                    } else {
+                        state_dir.join("downloads")
+                    }
+                });
             let bridge = flow_engine::CdpFlowBridge::new(flow_engine::CdpBridgeConfig {
                 profile_dir: state_dir.join("cdp-profile"),
                 cache_dir: state_dir.join("cache"),
@@ -248,7 +254,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let obscura_bin = state_dir.join("bin").join(if cfg!(windows) { "obscura.exe" } else { "obscura" });
             let downloads_dir = std::env::var("FLOW_DOWNLOADS_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(|_| state_dir.join("downloads"));
+                .unwrap_or_else(|_| {
+                    if cfg!(windows) {
+                        PathBuf::from(r"C:\downloads")
+                    } else {
+                        state_dir.join("downloads")
+                    }
+                });
             println!("State dir: {}", state_dir.display());
             println!("Downloads dir: {}", downloads_dir.display());
             println!("Obscura binary: {} (exists={})", obscura_bin.display(), obscura_bin.exists());

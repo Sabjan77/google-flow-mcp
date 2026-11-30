@@ -34,7 +34,11 @@ pub struct ObscuraConfig {
 }
 
 fn default_obscura_downloads_dir() -> PathBuf {
-    PathBuf::from(".google-flow-obscura-mcp/downloads")
+    if cfg!(windows) {
+        PathBuf::from(r"C:\downloads")
+    } else {
+        PathBuf::from(".google-flow-obscura-mcp/downloads")
+    }
 }
 
 impl Default for ObscuraConfig {
@@ -49,7 +53,7 @@ impl Default for ObscuraConfig {
             obscura_bin: bin,
             storage_dir: base.join("obscura-storage"),
             cache_dir: base.join("cache"),
-            downloads_dir: base.join("downloads"),
+            downloads_dir: default_obscura_downloads_dir(),
             port: 9245,
             stealth: true,
             state_dir: None,

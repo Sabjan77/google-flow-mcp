@@ -49,7 +49,11 @@ fn default_cdp_port() -> u16 {
 }
 
 fn default_downloads_dir() -> PathBuf {
-    PathBuf::from(".google-flow-obscura-mcp/downloads")
+    if cfg!(windows) {
+        PathBuf::from(r"C:\downloads")
+    } else {
+        PathBuf::from(".google-flow-obscura-mcp/downloads")
+    }
 }
 
 impl Default for CdpBridgeConfig {
