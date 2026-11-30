@@ -1,4 +1,4 @@
-# Google Flow Rust MCP — Engineering Guidelines
+# Google Flow Rust MCP - Engineering Guidelines
 
 ## Agent skills
 

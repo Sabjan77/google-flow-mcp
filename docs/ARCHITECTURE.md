@@ -9,7 +9,7 @@
 | `flow-core` | Canonical `ModelCatalog` (`omni-1.2-flash`, `veo-3.1-lite`, `nano-banana-2.1`, `nano-banana-pro`), `CreditQuote`, `SpendPolicy` (`--no-spend`, `max_credits`), `CorrectionPlan`, and structured `FlowError` (`code`, `charged`, `next_action`). |
 | `flow-auth` | Read-only SQLite copier/harvester for local Firefox `cookies.sqlite` profiles, `ListAccounts` email + `authuser` index mapper, `AccountRegistry` (`accounts.json` + per-account `profiles/<email>/cookies.json`), and `SessionLock` (`session.lock`). |
 | `flow-engine` | `FlowTransport` trait, `ObscuraFlowBridge` (raw CDP WebSocket + `LP.getMarkdown` + `@eN` interactive map + `Worker` `importScripts` shim), `CdpFlowBridge` (`--headless=new` clean Chrome CDP), `ResilientObscuraMutator`, `HybridFlowEngine`, and async `JobManager`. |
-| `flow-vision` | Local FFmpeg/FFprobe pipeline: `analyze_video_telemetry`, `inspect_video_grid` (3×3 timestamped contact sheets), `inspect_frame_range` (high-FPS loupe crop), `inspect_audio` (spectrogram), `compare_takes`, `trim_and_extract_frame`, and `concat_clips`. |
+| `flow-vision` | Local FFmpeg/FFprobe pipeline: `analyze_video_telemetry`, `inspect_video_grid` (3x3 timestamped contact sheets), `inspect_frame_range` (high-FPS loupe crop), `inspect_audio` (spectrogram), `compare_takes`, `trim_and_extract_frame`, and `concat_clips`. |
 | `flow-web` | Axum Control Plane (`/`, `/health`, `/api/accounts`, `/api/accounts/sync`) with permissive CORS. |
 | `flow-mcp` | Binary entrypoint (`google-flow-obscura-mcp`), CLI subcommands (`stdio`, `serve`, `sync`, `accounts`, `switch`, `login`, `doctor`, `install-skill`), Streamable HTTP `/mcp` router, embedded `SKILL.md` auto-installer, and 24h-throttled Obscura auto-updater trigger. |
 
@@ -17,7 +17,7 @@
 
 1. **Obscura (`v0.2.7`) Strengths**:
    - Fast cold startup, low memory footprint, native `LP.getMarkdown` extraction, `@eN` interactive element indexing, and stealth TLS without Chrome binary overhead.
-   - Handles `flow_snapshot`, `flow_crawl`, `flow_act`, `list_projects`, and `list_assets` cleanly in ~8–10s with full multi-account isolation (`--storage-dir <state_dir>/obscura-storage/<email_slug>`).
+   - Handles `flow_snapshot`, `flow_crawl`, `flow_act`, `list_projects`, and `list_assets` cleanly in ~8-10s with full multi-account isolation (`--storage-dir <state_dir>/obscura-storage/<email_slug>`).
 2. **Google reCAPTCHA Enterprise Limitation in Obscura `v0.2.7`**:
    - When submitting a generation on `flow.google.com`, Flow invokes `grecaptcha.enterprise.execute()` inside a cross-origin `recaptcha/enterprise/anchor` iframe worker (`webworker.js`).
    - Obscura `v0.2.7`'s V8 worker sandbox lacks native `importScripts()` inside cross-origin iframe workers, causing `reCAPTCHA Timeout (C)/(z)`.

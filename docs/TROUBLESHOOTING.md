@@ -1,7 +1,7 @@
 # Troubleshooting Guide
 
 ## 1. `signed_in: false` or Redirect to `flow.google.com/about`
-- **Cause**: Google rotates `__Secure-1PSIDTS` / `__Secure-3PSIDTS` cookies every ~12–24 hours.
+- **Cause**: Google rotates `__Secure-1PSIDTS` / `__Secure-3PSIDTS` cookies every ~12-24 hours.
 - **Fix**: Open [flow.google.com](https://flow.google.com) once in Firefox, then call `auth_sync_firefox` (or run `google-flow-obscura-mcp sync`). Add the persistent `user.js` from [`docs/SETUP_AND_DEPLOYMENT.md`](SETUP_AND_DEPLOYMENT.md) to stop Firefox from clearing cookies on shutdown.
 
 ## 2. `CREDIT_CAP_EXCEEDED` (`charged: "no"`)

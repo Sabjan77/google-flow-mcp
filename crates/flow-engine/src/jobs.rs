@@ -147,7 +147,7 @@ impl JobManager {
         let job_id = format!("job_{}", Uuid::new_v4().simple());
         let now = Utc::now().to_rfc3339();
 
-        // Single-shot submission — strictly NO automatic retries on billed calls.
+        // Single-shot submission: strictly NO automatic retries on billed calls.
         match self.transport.submit_video(req).await {
             Ok(op) => {
                 let is_done = op.status == "completed";

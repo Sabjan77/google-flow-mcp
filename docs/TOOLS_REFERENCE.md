@@ -2,7 +2,7 @@
 
 All 27 tools are exposed identically over `stdio` JSON-RPC 2.0 and Streamable HTTP (`POST /mcp`).
 
-## 1. Auth & Accounts (4 Tools — 0 Credits)
+## 1. Auth & Accounts (4 Tools, 0 Credits)
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ All 27 tools are exposed identically over `stdio` JSON-RPC 2.0 and Streamable HT
 | `auth_switch_account` | `{ "account": "email-or-alias" }` | Switches the active Google account immediately for subsequent calls. |
 | `get_credits` | `{ "account": "default" }` | Returns account tier and credit balance metadata. |
 
-## 2. Discovery & Projects (4 Tools — 0 Credits)
+## 2. Discovery & Projects (4 Tools, 0 Credits)
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ All 27 tools are exposed identically over `stdio` JSON-RPC 2.0 and Streamable HT
 | `create_project` | `{ "title": "..." }` | Clicks `New project` in Flow via Obscura and returns the new project ID. |
 | `list_assets` | `{ "project_id": "..." }` | Lists video/image asset URLs inside a Flow project. |
 
-## 3. Generation & Quote (5 Tools — Billed Mutations Guarded)
+## 3. Generation & Quote (5 Tools, Billed Mutations Guarded)
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ All 27 tools are exposed identically over `stdio` JSON-RPC 2.0 and Streamable HT
 | `extend_clip` | `{ "source_clip_id": "...", "prompt": "...", "max_credits": 20 }` | Extends an existing clip in Flow. |
 | `edit_clip_v2v` | `{ "source_clip_id": "...", "edit_prompt": "...", "max_credits": 20 }` | Video-to-video edit on an existing clip. |
 
-## 4. Visual & Audio Inspection (5 Tools — 0 Credits, Local FFmpeg)
+## 4. Visual & Audio Inspection (5 Tools, 0 Credits, Local FFmpeg)
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
@@ -49,14 +49,14 @@ All 27 tools are exposed identically over `stdio` JSON-RPC 2.0 and Streamable HT
 | `assemble_scene` | `{ "clip_paths": ["a.mp4", "b.mp4"], "output_path": "final.mp4" }` | Concatenates clips seamlessly via FFmpeg (relative `output_path` saves inside `downloads/`). |
 | `upscale_clip` | `{ "clip_id": "...", "target": "1080p" }` | Queues clip upscaling. |
 
-## 6. Async Jobs (2 Tools — 0 Credits)
+## 6. Async Jobs (2 Tools, 0 Credits)
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
 | `get_job` | `{ "job_id": "job_..." }` | Polls async job state (`running` -> `completed` with `local_clip_path` in `downloads/`, or `failed` with `error` + `charged`). |
 | `cancel_job` | `{ "job_id": "job_..." }` | Marks a job `cancelled` so late updates are ignored. |
 
-## 7. Obscura Agent-Browser Primitives (3 Tools — 0 Credits)
+## 7. Obscura Agent-Browser Primitives (3 Tools, 0 Credits)
 
 | Tool | Arguments | Description |
 | --- | --- | --- |

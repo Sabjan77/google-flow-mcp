@@ -3,9 +3,9 @@ name: google-flow-mcp
 description: Operate Google Flow (flow.google.com) natively via the 27-tool Rust Google Flow Obscura MCP server. Use whenever generating AI videos or images, extending/editing clips, inspecting video contact sheets or audio spectrograms, assembling multi-scene reels, switching Google accounts, or browsing/crawling Flow projects safely with strict credit guardrails.
 ---
 
-# Google Flow MCP — Agent Operating Skill
+# Google Flow MCP: Agent Operating Skill
 
-You have native access to the **Google Flow MCP** (`google-flow-obscura-mcp`) — a pure-Rust, 100% headless, Obscura-first MCP server exposing **27 tools across 7 domains** over `stdio` or remote Streamable HTTP (`/mcp`).
+You have native access to the **Google Flow MCP** (`google-flow-obscura-mcp`), a pure-Rust, 100% headless, Obscura-first MCP server exposing **27 tools across 7 domains** over `stdio` or remote Streamable HTTP (`/mcp`).
 
 ## Golden Rules (Always Enforce)
 
@@ -16,8 +16,8 @@ You have native access to the **Google Flow MCP** (`google-flow-obscura-mcp`) �
    - Never blindly retry a failed `generate_video` if `charged` is `"maybe"` or `"yes"`. Inspect the project first with `flow_snapshot` or `list_projects` to verify whether Flow already created the clip.
 3. **Async `generate_video` -> `get_job` Polling Loop (Never Timeout)**:
    - `generate_video` defaults to async (`wait: false`) and returns `{ job: { job_id, status: "running" }, poll_tool: "get_job" }` in `<10ms` so remote Cloudflare/HTTP clients never hit 60s timeouts.
-   - Poll `get_job(job_id)` every 15–30 seconds until `status` is `"completed"` or `"failed"`.
-   - On completion, read `local_clip_path` — all generated videos download natively into `<state_dir>/downloads/` (default `~/.google-flow-obscura-mcp/downloads/`).
+   - Poll `get_job(job_id)` every 15-30 seconds until `status` is `"completed"` or `"failed"`.
+   - On completion, read `local_clip_path`: all generated videos download natively into `<state_dir>/downloads/` (default `~/.google-flow-obscura-mcp/downloads/`).
 4. **Always Run Visual & Audio QC Before Declaring Success**:
    - After every generation or assembly, call `analyze_video_telemetry(video_path)` + `inspect_video_grid(video_path, cols=3, rows=3)` (and `inspect_audio(video_path)` when voiceover/BGM matters).
    - If a defect appears late in a clip, call `command_correction` -> `trim_and_reextend` instead of wasting credits regenerating from scratch.
@@ -35,7 +35,7 @@ You have native access to the **Google Flow MCP** (`google-flow-obscura-mcp`) �
 - `list_models`: Inspect active models (`omni-1.2-flash` 3 cr/s, `veo-3.1-lite` 2 cr/s, `nano-banana-2.1` 0 cr, `nano-banana-pro` 0 cr).
 - `flow_snapshot` / `flow_crawl` / `flow_act`: Fast headless Obscura page markdown, `@eN` interactive element map, screenshots, and DOM actions.
 
-### 2. Generation (Billed — Guarded)
+### 2. Generation (Billed, Guarded)
 - `quote_generation`: Calculate exact credit cost before running.
 - `generate_video`: Required fields: `project_id`, `prompt`, `model`, `duration_secs`, `aspect_ratio` (`landscape16x9` | `portrait9x16` | `square1x1`), `ingredient_paths` (`[]` if none), plus recommended `max_credits` and `idempotency_key`.
 - `get_job` / `cancel_job`: Poll async generation progress and retrieve `local_clip_path` from `downloads/`.
