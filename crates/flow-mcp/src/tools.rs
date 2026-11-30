@@ -20,18 +20,19 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Canonical 27-tool registry metadata (7 domains) exposed over MCP.
+/// Canonical 28-tool registry metadata (7 domains) exposed over MCP.
 pub const TOOL_NAMES: &[&str] = &[
     // 1. Auth & Accounts (4)
     "auth_status",
     "auth_sync_firefox",
     "auth_switch_account",
     "get_credits",
-    // 2. Discovery & Projects (4)
+    // 2. Discovery & Projects (5)
     "list_models",
     "list_projects",
     "create_project",
     "list_assets",
+    "upload_media",
     // 3. Generation & Quote (5)
     "quote_generation",
     "generate_video",
@@ -137,6 +138,7 @@ pub struct FlowApp {
     pub policy: SpendPolicy,
     pub transport: Arc<dyn FlowTransport>,
     pub obscura: Arc<ObscuraFlowBridge>,
+    pub chrome: Arc<CdpFlowBridge>,
     pub jobs: JobManager,
     last_update_check_epoch: std::sync::atomic::AtomicU64,
 }
@@ -187,12 +189,12 @@ impl FlowApp {
             ..Default::default()
         }));
         let mutator: Arc<dyn FlowTransport> = match std::env::var("FLOW_ENGINE").as_deref() {
-            Ok("chrome") => chrome,
+            Ok("chrome") => chrome.clone(),
             Ok("obscura_only") => obscura.clone(),
             // Default (Option A): 100% headless hybrid (Obscura primary + invisible --headless=new Chrome fallback for reCAPTCHA)
             _ => Arc::new(ResilientObscuraMutator {
                 obscura: obscura.clone(),
-                chrome,
+                chrome: chrome.clone(),
             }),
         };
         let transport: Arc<dyn FlowTransport> = Arc::new(HybridFlowEngine { reader, mutator });
@@ -207,6 +209,7 @@ impl FlowApp {
             policy,
             transport,
             obscura,
+            chrome,
             jobs,
             last_update_check_epoch: std::sync::atomic::AtomicU64::new(0),
         }
@@ -289,6 +292,25 @@ impl FlowApp {
                         "count": assets.len(),
                         "assets": assets
                     })),
+                    Err(e) => ToolOutput::err(json!(e.to_structured())),
+                }
+            }
+            "upload_media" => {
+                let pid = args["project_id"].as_str().unwrap_or("");
+                let files: Vec<PathBuf> = args["file_paths"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(PathBuf::from)).collect())
+                    .unwrap_or_default();
+                let attach_to_prompt = args
+                    .get("attach_to_prompt")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                match self
+                    .obscura
+                    .upload_media_via_obscura(pid, &files, attach_to_prompt)
+                    .await
+                {
+                    Ok(res) => ToolOutput::ok(res),
                     Err(e) => ToolOutput::err(json!(e.to_structured())),
                 }
             }

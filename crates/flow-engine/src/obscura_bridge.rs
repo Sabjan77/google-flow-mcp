@@ -704,6 +704,229 @@ impl ObscuraFlowBridge {
         })
     }
 
+    /// Uploads one or more local image/video files into a Flow project's Media Library
+    /// (or attaches them to the prompt box) natively via Obscura CDP `DOM.setFileInputFiles` (0 credits).
+    pub async fn upload_media_via_obscura(
+        &self,
+        project_id: &str,
+        file_paths: &[PathBuf],
+        attach_to_prompt: bool,
+    ) -> FlowResult<Value> {
+        let valid_files: Vec<String> = file_paths
+            .iter()
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        if valid_files.is_empty() {
+            return Err(FlowError::ProtocolDrift(
+                "No existing local files found in file_paths to upload.".into(),
+            ));
+        }
+
+        let (_proc, mut cdp, sid, acct_email, authuser) = self.spawn_and_connect().await?;
+        let existing_pid = Self::is_existing_project_uuid(Some(project_id));
+        let base_target = if let Some(pid) = existing_pid {
+            format!("{FLOW_APP_URL}/project/{pid}")
+        } else {
+            FLOW_APP_URL.to_string()
+        };
+        let start_url = Self::apply_account_route(&base_target, acct_email.as_deref(), authuser);
+        cdp.send("Page.navigate", json!({ "url": start_url }), Some(&sid))
+            .await?;
+
+        let mut ready = false;
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let url_now = cdp
+                .eval(&sid, "location.href")
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            if url_now.contains("accounts.google.com/v3/signin") || url_now.contains("ServiceLogin") {
+                return Err(FlowError::AuthRequired(
+                    "Obscura session not signed in to flow.google.com; call auth_sync_firefox and retry.".into(),
+                ));
+            }
+            let ok = cdp
+                .eval(
+                    &sid,
+                    r#"Boolean(document.querySelector('button[aria-label="Add media menu"], button[aria-label="Add ingredients to the prompt box"]'))"#,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if ok {
+                ready = true;
+                break;
+            }
+        }
+        if !ready {
+            let cur_url = cdp.eval(&sid, "location.href").await.ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+            return Err(FlowError::AuthRequired(format!(
+                "Flow project workspace did not load in Obscura (current URL: {cur_url})."
+            )));
+        }
+
+        let media_before = cdp
+            .eval(&sid, r#"document.querySelectorAll('img[src*="/asb/"], video').length"#)
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        let check_input_js = r#"(() => {
+            const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
+            if (!inputs.length) return '';
+            return inputs.map(i => i.getAttribute('accept') || '*').join(' | ');
+        })()"#;
+
+        let mut accept_str = cdp
+            .eval(&sid, check_input_js)
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or_default();
+        let mut clicked_step = String::from("INPUT_ALREADY_PRESENT");
+
+        if accept_str.is_empty() {
+            let btn_sel = if attach_to_prompt {
+                r#"button[aria-label="Add ingredients to the prompt box"]"#
+            } else {
+                r#"button[aria-label="Add media menu"]"#
+            };
+            let btn_xy = cdp
+                .eval(
+                    &sid,
+                    &format!(
+                        r#"(() => {{
+                            const b = document.querySelector({sel}) || document.querySelector('button[aria-label="Add media menu"]');
+                            if (!b) return null;
+                            const r = b.getBoundingClientRect();
+                            return {{ x: r.x + r.width/2, y: r.y + r.height/2, label: b.getAttribute('aria-label') || '' }};
+                        }})()"#,
+                        sel = serde_json::to_string(btn_sel).unwrap()
+                    ),
+                )
+                .await
+                .ok()
+                .unwrap_or(Value::Null);
+            if let (Some(x), Some(y)) = (btn_xy["x"].as_f64(), btn_xy["y"].as_f64()) {
+                let _ = cdp.click_xy(&sid, x, y).await;
+                clicked_step = format!("CLICKED:{}", btn_xy["label"].as_str().unwrap_or("btn"));
+                tokio::time::sleep(Duration::from_millis(900)).await;
+            }
+            accept_str = cdp
+                .eval(&sid, check_input_js)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+
+            if accept_str.is_empty() {
+                let sub_xy = cdp
+                    .eval(
+                        &sid,
+                        r#"(() => {
+                            const opts = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li, label'));
+                            const opt = opts.find(el => {
+                                const r = el.getBoundingClientRect();
+                                if (r.width <= 0 || r.height <= 0) return false;
+                                return /upload|from device|computer|import/i.test((el.innerText || el.getAttribute('aria-label') || '').trim());
+                            });
+                            if (!opt) return null;
+                            const r = opt.getBoundingClientRect();
+                            return { x: r.x + r.width/2, y: r.y + r.height/2, text: (opt.innerText || '').trim().slice(0, 40) };
+                        })()"#,
+                    )
+                    .await
+                    .ok()
+                    .unwrap_or(Value::Null);
+                if let (Some(x), Some(y)) = (sub_xy["x"].as_f64(), sub_xy["y"].as_f64()) {
+                    let _ = cdp.click_xy(&sid, x, y).await;
+                    clicked_step.push_str(&format!(" -> SUBMENU:{}", sub_xy["text"].as_str().unwrap_or("")));
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                }
+                accept_str = cdp
+                    .eval(&sid, check_input_js)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default();
+            }
+        }
+
+        let mut attached = false;
+        if let Ok(doc) = cdp.send("DOM.getDocument", json!({ "depth": -1 }), Some(&sid)).await {
+            if let Some(root_id) = doc["root"]["nodeId"].as_i64() {
+                if let Ok(q) = cdp
+                    .send(
+                        "DOM.querySelector",
+                        json!({ "nodeId": root_id, "selector": "input[type=\"file\"]" }),
+                        Some(&sid),
+                    )
+                    .await
+                {
+                    if let Some(node_id) = q["nodeId"].as_i64().filter(|&id| id > 0) {
+                        if cdp
+                            .send(
+                                "DOM.setFileInputFiles",
+                                json!({ "nodeId": node_id, "files": valid_files }),
+                                Some(&sid),
+                            )
+                            .await
+                            .is_ok()
+                        {
+                            attached = true;
+                            let _ = cdp
+                                .eval(
+                                    &sid,
+                                    r#"(() => {
+                                        const inp = document.querySelector('input[type="file"]');
+                                        if (inp) {
+                                            inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                            inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                        }
+                                    })()"#,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let media_after = cdp
+            .eval(&sid, r#"document.querySelectorAll('img[src*="/asb/"], video').length"#)
+            .await
+            .ok()
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let screenshot_path = self.capture_png(&mut cdp, &sid, "upload_verify").await;
+        let final_url = cdp
+            .eval(&sid, "location.href")
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .unwrap_or(start_url);
+
+        Ok(json!({
+            "engine": "obscura",
+            "project_id": existing_pid.unwrap_or(project_id),
+            "url": final_url,
+            "attach_to_prompt": attach_to_prompt,
+            "uploaded_files": valid_files,
+            "input_attached": attached,
+            "input_accept": accept_str,
+            "clicked_step": clicked_step,
+            "media_before": media_before,
+            "media_after": media_after,
+            "screenshot_path": screenshot_path
+        }))
+    }
+
     fn is_existing_project_uuid(project_id: Option<&str>) -> Option<&str> {
         let pid = project_id?.trim();
         if pid.len() == 36 && pid.chars().filter(|&c| c == '-').count() == 4 {

@@ -32,7 +32,8 @@ You have native access to the **Google Flow MCP** (`google-flow-obscura-mcp`), a
 - `auth_status`: Check active account, synced pool, and `--no-spend` lockout state.
 - `auth_sync_firefox`: Windowless NotebookLM-style cookie sync across all local Firefox profiles.
 - `auth_switch_account`: Switch active Google account by email or alias.
-- `list_models`: Inspect active models (`omni-1.2-flash` 3 cr/s, `veo-3.1-lite` 2 cr/s, `nano-banana-2.1` 0 cr, `nano-banana-pro` 0 cr).
+- `list_models` / `list_projects` / `create_project` / `list_assets`: Inspect active models (`omni-1.2-flash` 3 cr/s, `veo-3.1-lite` 2 cr/s, `nano-banana-2.1` 0 cr, `nano-banana-pro` 0 cr), list/create Flow projects, and list project assets.
+- `upload_media(project_id, file_paths, attach_to_prompt=false)`: Upload local background images, character sheets, or reference videos into a Flow project's Media Library (or attach to the prompt box) via headless Chrome CDP (0 credits).
 - `flow_snapshot` / `flow_crawl` / `flow_act`: Fast headless Obscura page markdown, `@eN` interactive element map, screenshots, and DOM actions.
 
 ### 2. Generation (Billed, Guarded)

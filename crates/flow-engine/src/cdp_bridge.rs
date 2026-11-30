@@ -306,6 +306,289 @@ impl CdpFlowBridge {
         })
     }
 
+    /// Uploads one or more local image/video files into a Flow project's Media Library
+    /// (or attaches them directly into the prompt box when `attach_to_prompt = true`)
+    /// using headless Chrome CDP `DOM.setFileInputFiles` (0 credits).
+    pub async fn upload_media_via_browser(
+        &self,
+        project_id: &str,
+        file_paths: &[PathBuf],
+        attach_to_prompt: bool,
+    ) -> FlowResult<serde_json::Value> {
+        let valid_files: Vec<String> = file_paths
+            .iter()
+            .filter(|p| p.is_file())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        if valid_files.is_empty() {
+            return Err(FlowError::ProtocolDrift(
+                "No existing local files found in file_paths to upload.".into(),
+            ));
+        }
+
+        self.human_pace().await;
+        let (jar, profile_dir) = self.resolve_active_jar();
+        let authuser = jar.as_ref().and_then(|j| j.authuser);
+        let acct_email = jar.as_ref().and_then(|j| j.account_email.clone());
+        let (mut browser, pump, mut child) = self.launch_clean_chrome(false, &profile_dir).await?;
+
+        let page = browser.new_page("about:blank").await.map_err(|e| FlowError::Upstream {
+            message: format!("Failed opening Flow page for upload: {e}"),
+            charged: ChargeState::No,
+            next_action: NextAction::Retry,
+        })?;
+        self.inject_firefox_cookies_jar(&page, jar.as_ref()).await;
+
+        let existing_pid = Self::is_existing_project_uuid(Some(project_id));
+        let base_target = if let Some(pid) = existing_pid {
+            format!("{FLOW_APP_URL}/project/{pid}")
+        } else {
+            FLOW_APP_URL.to_string()
+        };
+        let start_url = Self::apply_account_route(&base_target, acct_email.as_deref(), authuser);
+        let _ = page.goto(&start_url).await;
+
+        // Wait up to 45s for Flow project workspace to mount
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut ready = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(url)) = page.url().await {
+                if url.starts_with(FLOW_APP_URL) && !url.contains("accounts.google.com") {
+                    let state: String = page
+                        .evaluate(
+                            r#"(() => {
+                                const d = document.querySelector('button[aria-label="Dismiss banner"]');
+                                if (d && d.offsetParent !== null) d.click();
+                                if (
+                                    document.querySelector('button[aria-label="Add media menu"]')
+                                    || document.querySelector('button[aria-label="Add ingredients to the prompt box"]')
+                                ) return 'READY';
+                                if (location.pathname.startsWith('/about')) {
+                                    const cta = Array.from(document.querySelectorAll('a, button')).find(
+                                        b => /create with google flow|try in google flow|get started/i.test((b.innerText || '').trim())
+                                    );
+                                    if (cta) { cta.click(); return 'CLICKED_ABOUT_CTA'; }
+                                }
+                                return 'LOADING';
+                            })()"#,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_value().ok())
+                        .unwrap_or_default();
+                    if state == "READY" {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+
+        if !ready {
+            let cur_url = page.url().await.ok().flatten().unwrap_or_default();
+            let _ = browser.close().await;
+            pump.abort();
+            let _ = child.kill();
+            return Err(FlowError::AuthRequired(format!(
+                "Flow project workspace did not load for upload (current URL: {cur_url})."
+            )));
+        }
+
+        let media_before: usize = page
+            .evaluate(r#"document.querySelectorAll('img[src*="/asb/"], video').length"#)
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(0);
+
+        let (attached, input_accept, clicked_step) =
+            Self::attach_files_to_page(&page, &valid_files, attach_to_prompt).await;
+
+        // Allow Flow to process & render uploaded thumbnails
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let media_after: usize = page
+            .evaluate(r#"document.querySelectorAll('img[src*="/asb/"], video').length"#)
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or(0);
+
+        let _ = tokio::fs::create_dir_all(&self.config.cache_dir).await;
+        let shot_path = self
+            .config
+            .cache_dir
+            .join(format!("upload_verify_{}.png", Uuid::new_v4().simple()));
+        let _ = page
+            .save_screenshot(
+                ScreenshotParams::builder()
+                    .format(CaptureScreenshotFormat::Png)
+                    .full_page(false)
+                    .build(),
+                &shot_path,
+            )
+            .await;
+
+        let final_url = page.url().await.ok().flatten().unwrap_or(start_url);
+        let _ = browser.close().await;
+        pump.abort();
+        let _ = child.kill();
+
+        Ok(serde_json::json!({
+            "project_id": existing_pid.unwrap_or(project_id),
+            "url": final_url,
+            "attach_to_prompt": attach_to_prompt,
+            "uploaded_files": valid_files,
+            "input_attached": attached,
+            "input_accept": input_accept,
+            "clicked_step": clicked_step,
+            "media_before": media_before,
+            "media_after": media_after,
+            "screenshot_path": shot_path,
+        }))
+    }
+
+    async fn attach_files_to_page(
+        page: &chromiumoxide::Page,
+        valid_files: &[String],
+        prefer_prompt_box: bool,
+    ) -> (bool, String, String) {
+        let mut clicked_step = String::new();
+
+        // Check if an <input type="file"> is already in DOM; if not, click the appropriate menu button
+        let check_input_js = r#"(() => {
+            const inp = document.querySelector('input[type="file"]');
+            return inp ? (inp.getAttribute('accept') || '*') : '';
+        })()"#;
+
+        let mut accept_str: String = page
+            .evaluate(check_input_js)
+            .await
+            .ok()
+            .and_then(|v| v.into_value().ok())
+            .unwrap_or_default();
+
+        if accept_str.is_empty() {
+            let primary_sel = if prefer_prompt_box {
+                r#"button[aria-label="Add ingredients to the prompt box"]"#
+            } else {
+                r#"button[aria-label="Add media menu"]"#
+            };
+            let fallback_sel = if prefer_prompt_box {
+                r#"button[aria-label="Add media menu"]"#
+            } else {
+                r#"button[aria-label="Add ingredients to the prompt box"]"#
+            };
+            let open_js = format!(
+                r#"(() => {{
+                    const p = document.querySelector({primary});
+                    if (p && p.offsetParent !== null) {{ p.click(); return 'CLICKED_PRIMARY'; }}
+                    const f = document.querySelector({fallback});
+                    if (f && f.offsetParent !== null) {{ f.click(); return 'CLICKED_FALLBACK'; }}
+                    return 'NO_MENU_BTN';
+                }})()"#,
+                primary = serde_json::to_string(primary_sel).unwrap(),
+                fallback = serde_json::to_string(fallback_sel).unwrap(),
+            );
+            clicked_step = page
+                .evaluate(open_js)
+                .await
+                .ok()
+                .and_then(|v| v.into_value().ok())
+                .unwrap_or_default();
+            tokio::time::sleep(Duration::from_millis(900)).await;
+
+            accept_str = page
+                .evaluate(check_input_js)
+                .await
+                .ok()
+                .and_then(|v| v.into_value().ok())
+                .unwrap_or_default();
+
+            if accept_str.is_empty() {
+                let sub_click: String = page
+                    .evaluate(
+                        r#"(() => {
+                            const opts = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li, label'));
+                            const opt = opts.find(el => {
+                                const r = el.getBoundingClientRect();
+                                if (r.width <= 0 || r.height <= 0) return false;
+                                return /upload|from device|computer|import/i.test((el.innerText || el.getAttribute('aria-label') || '').trim());
+                            });
+                            if (opt) { opt.click(); return 'CLICKED_SUBMENU:' + (opt.innerText || '').trim().slice(0, 40); }
+                            return 'NO_SUBMENU';
+                        })()"#,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_value().ok())
+                    .unwrap_or_default();
+                clicked_step.push_str(" -> ");
+                clicked_step.push_str(&sub_click);
+                tokio::time::sleep(Duration::from_millis(900)).await;
+
+                accept_str = page
+                    .evaluate(check_input_js)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_value().ok())
+                    .unwrap_or_default();
+            }
+        } else {
+            clicked_step = "INPUT_ALREADY_PRESENT".into();
+        }
+
+        let mut attached = false;
+        if let Ok(doc) = page.execute(GetDocumentParams::builder().depth(-1).build()).await {
+            if let Ok(q) = page
+                .execute(
+                    QuerySelectorParams::builder()
+                        .node_id(doc.root.node_id)
+                        .selector(r#"input[type="file"]"#)
+                        .build()
+                        .unwrap(),
+                )
+                .await
+            {
+                if q.node_id.inner() != &0 {
+                    if page
+                        .execute(
+                            SetFileInputFilesParams::builder()
+                                .files(valid_files.to_vec())
+                                .node_id(q.node_id)
+                                .build()
+                                .unwrap(),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        attached = true;
+                        let _ = page
+                            .evaluate(
+                                r#"(() => {
+                                    const inp = document.querySelector('input[type="file"]');
+                                    if (inp) {
+                                        inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                        inp.dispatchEvent(new Event('change', { bubbles: true }));
+                                    }
+                                })()"#,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        tracing::info!(
+            attached,
+            count = valid_files.len(),
+            %accept_str,
+            %clicked_step,
+            "CDP file upload attempt finished"
+        );
+        (attached, accept_str, clicked_step)
+    }
+
     fn is_existing_project_uuid(project_id: Option<&str>) -> Option<&str> {
         let pid = project_id?.trim();
         if pid.len() == 36 && pid.chars().filter(|&c| c == '-').count() == 4 {
@@ -454,73 +737,9 @@ impl CdpFlowBridge {
             .map(|p| p.to_string_lossy().to_string())
             .collect();
         if !valid_ingredients.is_empty() {
-            // Open the prompt ingredients / upload menu so Flow mounts <input type="file">
-            let _ = page
-                .evaluate(
-                    r#"(() => {
-                        const btn = document.querySelector('button[aria-label="Add ingredients to the prompt box"]')
-                            || document.querySelector('button[aria-label="Add media menu"]');
-                        if (btn) { btn.click(); return true; }
-                        return false;
-                    })()"#,
-                )
-                .await;
-            tokio::time::sleep(Duration::from_millis(800)).await;
-
-            // Check if a menu item like "Upload" needs to be clicked to expose file input
-            let has_input: bool = page
-                .evaluate(r#"Boolean(document.querySelector('input[type="file"]'))"#)
-                .await
-                .ok()
-                .and_then(|v| v.into_value().ok())
-                .unwrap_or(false);
-            if !has_input {
-                let _ = page
-                    .evaluate(
-                        r#"(() => {
-                            const opt = Array.from(document.querySelectorAll('[role="menuitem"], button, li')).find(
-                                el => el.offsetParent !== null && /upload/i.test((el.innerText || '').trim())
-                            );
-                            if (opt) { opt.click(); return true; }
-                            return false;
-                        })()"#,
-                    )
-                    .await;
-                tokio::time::sleep(Duration::from_millis(800)).await;
-            }
-
-            if let Ok(doc) = page.execute(GetDocumentParams::builder().depth(-1).build()).await {
-                if let Ok(q) = page
-                    .execute(
-                        QuerySelectorParams::builder()
-                            .node_id(doc.root.node_id)
-                            .selector(r#"input[type="file"]"#)
-                            .build()
-                            .unwrap(),
-                    )
-                    .await
-                {
-                    if q.node_id.inner() != &0 {
-                        let set_res = page
-                            .execute(
-                                SetFileInputFilesParams::builder()
-                                    .files(valid_ingredients.clone())
-                                    .node_id(q.node_id)
-                                    .build()
-                                    .unwrap(),
-                            )
-                            .await;
-                        tracing::info!(
-                            count = valid_ingredients.len(),
-                            ok = set_res.is_ok(),
-                            "Attached ingredient files via CDP DOM.setFileInputFiles"
-                        );
-                        tokio::time::sleep(Duration::from_secs(3)).await;
-                    } else {
-                        tracing::warn!("No input[type=file] found for ingredient upload");
-                    }
-                }
-            }
+            let (_attached, _accept, _step) =
+                Self::attach_files_to_page(&page, &valid_ingredients, true).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
 
         // 2. Fill prompt & send trusted CDP click on `button[aria-label="Start generation"]`
