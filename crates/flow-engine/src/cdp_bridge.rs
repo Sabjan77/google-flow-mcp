@@ -283,10 +283,14 @@ impl CdpFlowBridge {
                     let check = page
                         .evaluate(
                             r#"(() => {
-                                const av = document.querySelector('a[aria-label*="Google Account"], [data-ogsr-up], img[alt*="Google Account"]');
-                                if (av) return av.getAttribute('aria-label') || av.getAttribute('alt') || 'signed-in';
-                                const hasInput = document.querySelector('textarea, [contenteditable="true"], button[aria-label="Add media menu"]');
-                                return hasInput ? 'flow-workspace-ready' : '';
+                                const av = document.querySelector('a[aria-label*="Google Account"], img[alt*="Google Account"]');
+                                const lbl = av ? (av.getAttribute('aria-label') || av.getAttribute('alt') || '') : '';
+                                const hasFlowUi = Boolean(
+                                    document.querySelector('textarea, [contenteditable="true"], button[aria-label="Add media menu"]')
+                                    || Array.from(document.querySelectorAll('button, a')).some(b => /new\s+project/i.test(b.innerText || ''))
+                                );
+                                if (lbl.includes('@') && hasFlowUi) return lbl.replace(/\s+/g, ' ').trim();
+                                return '';
                             })()"#,
                         )
                         .await;
@@ -314,12 +318,18 @@ impl CdpFlowBridge {
             )
             .await;
             tracing::info!(account = %acct_email, marker = %marker.display(), "Saved direct Google Chrome session marker");
-            // Give Chrome 2s to flush its native Cookies/DBSC SQLite DB cleanly before closing
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
 
+        // Graceful shutdown: wait up to 5s for Chrome to flush its Cookies SQLite WAL before killing
         let _ = browser.close().await;
         pump.abort();
+        for _ in 0..10 {
+            if let Ok(Some(_)) = child.try_wait() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         let _ = child.kill();
 
         authenticated_label.ok_or_else(|| {
@@ -731,22 +741,43 @@ impl CdpFlowBridge {
         tracing::info!(%start_url, existing_pid = ?existing_pid, ingredients = ingredient_paths.len(), "Navigating headless Chrome to Flow");
         let _ = page.goto(start_url).await;
 
-        // 1. Wait up to 90s for Flow workspace (dismissing promo banners; completing /about passive SSO;
-        // only clicking "New project" if no existing project_id was requested)
+        // 1. Wait up to 45s for Flow workspace (dismissing promo banners; completing /about passive SSO;
+        // fast-failing within ~8s on accounts.google.com/signin instead of waiting 90s)
         let allow_new_project = existing_pid.is_none();
-        let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         let mut ready = false;
         let mut clicked_about_once = false;
+        let mut injected_fallback = !has_direct_auth;
+        let mut signin_ticks: u32 = 0;
         while tokio::time::Instant::now() < auth_deadline {
             if let Ok(Some(url)) = page.url().await {
-                if url.starts_with(FLOW_APP_URL) && !url.contains("accounts.google.com") {
+                if url.contains("accounts.google.com") {
+                    signin_ticks += 1;
+                    if signin_ticks == 2 && !injected_fallback {
+                        // Direct Chrome session wasn't signed in; remove stale marker, inject Firefox cookies, and retry
+                        tracing::warn!("Direct Chrome session redirected to accounts.google.com; falling back to Firefox cookies");
+                        let _ = tokio::fs::remove_file(profile_dir.join(".direct_auth_ok")).await;
+                        self.inject_firefox_cookies_jar(&page, jar.as_ref()).await;
+                        injected_fallback = true;
+                        signin_ticks = 0;
+                        let retry_url = Self::apply_account_route(&base_target, acct_email.as_deref(), authuser);
+                        let _ = page.goto(retry_url).await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        continue;
+                    }
+                    if signin_ticks >= 4 {
+                        tracing::warn!(%url, "Headless Chrome stuck on accounts.google.com; failing fast");
+                        break;
+                    }
+                } else if url.starts_with(FLOW_APP_URL) {
+                    signin_ticks = 0;
                     // If passive SSO bounced us to dashboard while an existing project_id was requested, jump straight to it
                     if let Some(pid) = existing_pid {
                         if !url.contains("/about") && !url.contains(pid) {
                             let target = Self::apply_account_route(
                                 &format!("{FLOW_APP_URL}/project/{pid}"),
                                 acct_email.as_deref(),
-                                authuser,
+                                if injected_fallback { authuser } else { Some(0) },
                             );
                             let _ = page.goto(target).await;
                             tokio::time::sleep(Duration::from_secs(3)).await;
